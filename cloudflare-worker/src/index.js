@@ -197,7 +197,7 @@ async function generateToken(userId, username, env) {
   const payload = btoa(JSON.stringify({
     userId,
     username,
-    exp: Date.now() + 30 * 24 * 60 * 60 * 1000 // 30天过期
+    exp: Date.now() + 365 * 24 * 60 * 60 * 1000 // 1年过期
   }));
   const signature = await sign(`${header}.${payload}`, env);
   return `${header}.${payload}.${signature}`;
