@@ -2247,14 +2247,19 @@ class MainActivity : AppCompatActivity() {
                             "繁转简已" + if (t2sEnabled) "开启" else "关闭",
                             Toast.LENGTH_SHORT
                         ).show()
+                        val webView = activeTab?.webView
                         if (t2sEnabled) {
                             // 立即对当前所有标签页应用转换
                             for (tab in tabs) {
                                 tab.webView?.let { applyT2S(it) }
                             }
+                            // MHT 页面脚本被 sandbox 禁用，改用转换后的副本重新加载
+                            reloadMhtmlForT2S(webView, true)
                         } else {
-                            // 关闭时重新加载当前页以恢复原文
-                            activeTab?.webView?.reload()
+                            // 关闭时重新加载当前页以恢复原文；MHT 页面换回原始副本
+                            if (!reloadMhtmlForT2S(webView, false)) {
+                                webView?.reload()
+                            }
                         }
                         true
                     }
@@ -2542,7 +2547,310 @@ class MainActivity : AppCompatActivity() {
         desktopScripts.remove(webView)?.remove()
     }
 
+    // ==================== MHTML 繁转简 ====================
+    // WebView 把 MHTML 归档当作 sandbox 文档加载，脚本执行被禁止（连 evaluateJavascript
+    // 也会被拦，logcat 里能看到 "document's frame is sandboxed"），所以 .mht 页面不能像
+    // 普通网页那样注入 JS 转换。这里改为在加载前直接改写归档里的主 HTML 文本。
+
+    /** assets/t2s.json 的 Kotlin 版字典，供文件级转换使用（首次调用后缓存）。 */
+    private var t2sMapCache: Map<String, String>? = null
+
+    private fun t2sMap(): Map<String, String> {
+        t2sMapCache?.let { return it }
+        val json = org.json.JSONObject(
+            assets.open("t2s.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        )
+        val map = HashMap<String, String>(json.length() * 2)
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            map[key] = json.optString(key)
+        }
+        t2sMapCache = map
+        return map
+    }
+
+    /** 逐字符查表转换，兼容字典里用代理对表示的扩展字。 */
+    private fun convertChars(text: String, map: Map<String, String>): String {
+        var i = 0
+        val sb = StringBuilder(text.length)
+        while (i < text.length) {
+            val c = text[i]
+            if (c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+                val pair = text.substring(i, i + 2)
+                sb.append(map[pair] ?: pair)
+                i += 2
+            } else {
+                val one = c.toString()
+                sb.append(map[one] ?: one)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 只转换标签之外的文本，跳过 <script>/<style>/<textarea> 的内容，
+     * 避免把脚本代码和用户输入改坏。
+     */
+    private fun convertHtml(html: String, map: Map<String, String>): String {
+        val sb = StringBuilder(html.length)
+        var i = 0
+        while (i < html.length) {
+            val lt = html.indexOf('<', i)
+            if (lt < 0) {
+                sb.append(convertChars(html.substring(i), map))
+                break
+            }
+            if (lt > i) sb.append(convertChars(html.substring(i, lt), map))
+            val gt = findTagEnd(html, lt)
+            if (gt < 0) {
+                sb.append(html.substring(lt))
+                break
+            }
+            val tag = html.substring(lt, gt)
+            sb.append(tag)
+            i = gt
+            val name = tagName(tag)
+            if (!tag.startsWith("</") && (name == "script" || name == "style" || name == "textarea")) {
+                // 原始文本元素：整段原样复制到结束标签，不转换
+                val close = html.indexOf("</$name", i, ignoreCase = true)
+                if (close < 0) {
+                    sb.append(html.substring(i))
+                    break
+                }
+                val closeGt = findTagEnd(html, close)
+                if (closeGt < 0) {
+                    sb.append(html.substring(i))
+                    break
+                }
+                sb.append(html.substring(i, closeGt))
+                i = closeGt
+            }
+        }
+        return sb.toString()
+    }
+
+    /** 返回标签结束符 '>' 之后的下标；找不到返回 -1，引号内的 '>' 不算结束。 */
+    private fun findTagEnd(s: String, start: Int): Int {
+        var i = start + 1
+        var quote = '\u0000'
+        while (i < s.length) {
+            val c = s[i]
+            if (quote != '\u0000') {
+                if (c == quote) quote = '\u0000'
+            } else if (c == '"' || c == '\'') {
+                quote = c
+            } else if (c == '>') {
+                return i + 1
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun tagName(tag: String): String {
+        var i = 1
+        if (i < tag.length && (tag[i] == '/' || tag[i] == '!' || tag[i] == '?')) i++
+        while (i < tag.length && tag[i].isWhitespace()) i++
+        val start = i
+        while (i < tag.length && (tag[i].isLetterOrDigit() || tag[i] == '-' || tag[i] == ':')) i++
+        return tag.substring(start, i).lowercase()
+    }
+
+    /**
+     * 把 MHTML 归档里第一个 text/html 部分转成简体，写到 dst。
+     * @return true 表示生成了转换后的文件；false 表示没找到 HTML 部分、没有需要转换的字或解析失败。
+     */
+    private fun convertMhtmlFile(src: File, dst: File): Boolean {
+        return try {
+            // ISO-8859-1 能一个字符对应一个字节，未改动的部分可以原样写回
+            val raw = src.readBytes().toString(Charsets.ISO_8859_1)
+            val eol = if (raw.contains("\r\n")) "\r\n" else "\n"
+            val top = findHeaderBody(raw, 0, raw.length) ?: return false
+            val topHeaders = raw.substring(0, top.first)
+            val boundary = Regex("boundary\\s*=\\s*\"?([^\";\\r\\n]+)\"?", RegexOption.IGNORE_CASE)
+                .find(topHeaders)?.groupValues?.get(1)?.trim() ?: return false
+            val delimiter = "--$boundary"
+
+            // 找所有边界行的起始位置（包括结束边界 --boundary--）
+            val boundaries = ArrayList<Int>()
+            var scan = 0
+            while (true) {
+                val idx = raw.indexOf(delimiter, scan)
+                if (idx < 0) break
+                val atLineStart = idx == 0 || raw[idx - 1] == '\n'
+                val after = idx + delimiter.length
+                val isDelimiterLine = after >= raw.length ||
+                    raw[after] == '\r' || raw[after] == '\n' || raw[after] == '-'
+                if (atLineStart && isDelimiterLine) boundaries.add(idx)
+                scan = idx + delimiter.length
+            }
+            if (boundaries.size < 2) return false
+
+            for (bi in 0 until boundaries.size - 1) {
+                val partStart = lineEnd(raw, boundaries[bi])
+                if (partStart < 0) continue
+                val partEnd = boundaries[bi + 1]
+                val split = findHeaderBody(raw, partStart, partEnd) ?: continue
+                val headers = raw.substring(partStart, split.first)
+                val contentType = headerValue(headers, "Content-Type") ?: ""
+                if (!contentType.trim().startsWith("text/html", ignoreCase = true)) continue
+
+                // 边界前的换行属于分隔符，正文截止到它之前
+                var bodyEnd = partEnd
+                if (bodyEnd >= 2 && raw.substring(bodyEnd - 2, bodyEnd) == "\r\n") bodyEnd -= 2
+                else if (bodyEnd >= 1 && raw[bodyEnd - 1] == '\n') bodyEnd -= 1
+                val body = raw.substring(split.second, bodyEnd)
+
+                val encoding = headerValue(headers, "Content-Transfer-Encoding")?.lowercase() ?: ""
+                val bytes = when {
+                    encoding.contains("base64") ->
+                        android.util.Base64.decode(
+                            body.replace("\r", "").replace("\n", ""),
+                            android.util.Base64.DEFAULT
+                        )
+                    encoding.contains("quoted-printable") -> decodeQuotedPrintable(body)
+                    else -> body.toByteArray(Charsets.ISO_8859_1)
+                }
+                val charsetName = Regex("charset\\s*=\\s*\"?([^\";\\s]+)", RegexOption.IGNORE_CASE)
+                    .find(contentType)?.groupValues?.get(1)
+                val charset = try {
+                    if (charsetName != null) java.nio.charset.Charset.forName(charsetName)
+                    else Charsets.UTF_8
+                } catch (_: Exception) {
+                    Charsets.UTF_8
+                }
+                val html = bytes.toString(charset)
+                val converted = convertHtml(html, t2sMap())
+                if (converted == html) return false
+
+                val newHeaders = rebuildHeaders(headers, eol)
+                val encoded = android.util.Base64.encodeToString(
+                    converted.toByteArray(charset),
+                    android.util.Base64.NO_WRAP
+                )
+                val wrapped = encoded.chunked(76).joinToString(eol)
+                val out = StringBuilder(raw.length)
+                out.append(raw, 0, partStart)
+                out.append(newHeaders)
+                out.append(eol)
+                out.append(wrapped)
+                out.append(eol)
+                out.append(raw, boundaries[bi + 1], raw.length)
+                dst.writeBytes(out.toString().toByteArray(Charsets.ISO_8859_1))
+                return true
+            }
+            false
+        } catch (e: Exception) {
+            Log.d("T2S", "convertMhtmlFile failed: ${e.message}")
+            false
+        }
+    }
+
+    /** 返回头部结束位置和正文开始位置。 */
+    private fun findHeaderBody(s: String, from: Int, to: Int): Pair<Int, Int>? {
+        var i = from
+        while (i < to) {
+            if (s[i] == '\n') {
+                if (i + 1 < to && s[i + 1] == '\n') return i to i + 2
+                if (i + 2 < to && s[i + 1] == '\r' && s[i + 2] == '\n') return i to i + 3
+            }
+            i++
+        }
+        return null
+    }
+
+    /** 边界行之后正文的起始下标；找不到换行返回 -1。 */
+    private fun lineEnd(s: String, lineStart: Int): Int {
+        val nl = s.indexOf('\n', lineStart)
+        return if (nl < 0) -1 else nl + 1
+    }
+
+    private fun headerValue(headers: String, name: String): String? {
+        // 头可能折行（续行以空格/Tab 开头），先合并成逻辑行
+        val unfolded = headers.replace(Regex("\\r?\\n[ \\t]+"), " ")
+        val m = Regex("(?im)^" + Regex.escape(name) + "\\s*:\\s*(.*)$").find(unfolded) ?: return null
+        return m.groupValues[1].trim()
+    }
+
+    /** 头部里的传输编码改成 base64（正文会重新编码），并去掉旧的 Content-Length。 */
+    private fun rebuildHeaders(headers: String, eol: String): String {
+        val out = StringBuilder()
+        for (line in headers.split('\n')) {
+            val clean = line.removeSuffix("\r")
+            val lower = clean.trim().lowercase()
+            when {
+                lower.isEmpty() -> {}
+                lower.startsWith("content-transfer-encoding:") ->
+                    out.append("Content-Transfer-Encoding: base64").append(eol)
+                lower.startsWith("content-length:") -> {}
+                else -> out.append(clean).append(eol)
+            }
+        }
+        return out.toString()
+    }
+
+    /** 解码 MIME quoted-printable。 */
+    private fun decodeQuotedPrintable(s: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '=') {
+                if (i + 1 < s.length && s[i + 1] == '\n') { i += 2; continue }
+                if (i + 2 < s.length && s[i + 1] == '\r' && s[i + 2] == '\n') { i += 3; continue }
+                if (i + 2 < s.length) {
+                    val hi = Character.digit(s[i + 1], 16)
+                    val lo = Character.digit(s[i + 2], 16)
+                    if (hi >= 0 && lo >= 0) {
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                        continue
+                    }
+                }
+                out.write(c.code)
+                i++
+            } else {
+                out.write(c.code and 0xFF)
+                i++
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * 切换繁转简时，MHT 页面改用（或换回）转换后的副本重新加载。
+     * @return true 表示已由这里处理，调用方不要再 reload。
+     */
+    private fun reloadMhtmlForT2S(webView: WebView?, enable: Boolean): Boolean {
+        val url = webView?.url ?: return false
+        if (!url.startsWith("file://")) return false
+        val path = url.removePrefix("file://")
+        if (!path.endsWith(".mht", ignoreCase = true)) return false
+        val current = File(path)
+        return if (enable) {
+            if (current.name.endsWith("_t2s.mht")) return true
+            val dst = File(current.parentFile, current.nameWithoutExtension + "_t2s.mht")
+            if (current.exists() && convertMhtmlFile(current, dst)) {
+                webView.loadUrl("file://${dst.absolutePath}")
+            }
+            true
+        } else {
+            if (current.name.endsWith("_t2s.mht")) {
+                val original = File(current.parentFile, current.name.removeSuffix("_t2s.mht") + ".mht")
+                if (original.exists()) webView.loadUrl("file://${original.absolutePath}")
+            }
+            true
+        }
+    }
+
     private fun applyT2S(webView: WebView) {
+        val url = webView.url
+        // MHTML 文档被 WebView 置于 sandbox，脚本不会执行；繁转简在打开文件时已预处理
+        if (url != null && url.startsWith("file://") && url.substringBefore('?').endsWith(".mht", true)) {
+            return
+        }
         val script = t2sScriptCache ?: buildT2SScript().also { t2sScriptCache = it }
         webView.evaluateJavascript(script, null)
     }
@@ -2702,15 +3010,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun openMhtmlFromUri(uri: Uri) {
         try {
-            val tempFile = java.io.File(cacheDir, "open_${System.currentTimeMillis()}.mht")
+            val stamp = System.currentTimeMillis()
+            val tempFile = java.io.File(cacheDir, "open_$stamp.mht")
             contentResolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { input.copyTo(it) }
             } ?: run {
                 Toast.makeText(this, "无法读取文件", Toast.LENGTH_SHORT).show()
                 return
             }
+            // MHTML 在 WebView 里是 sandbox 文档，脚本被禁用，繁转简只能预先改文件
+            var loadFile = tempFile
+            if (t2sEnabled) {
+                val converted = java.io.File(cacheDir, "open_${stamp}_t2s.mht")
+                if (convertMhtmlFile(tempFile, converted)) loadFile = converted
+            }
             showWebView()
-            activeTab?.webView?.loadUrl("file://${tempFile.absolutePath}")
+            Log.d("T2S", "openMhtml load=${loadFile.name}")
+            activeTab?.webView?.loadUrl("file://${loadFile.absolutePath}")
         } catch (e: Exception) {
             Toast.makeText(this, "打开失败: ${e.message}", Toast.LENGTH_SHORT).show()
         }
