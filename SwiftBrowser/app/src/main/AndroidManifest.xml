@@ -35,6 +35,8 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <!-- 声明为“浏览器”类别，其他 App 按浏览器列表查询时才能发现本应用 -->
+                <category android:name="android.intent.category.APP_BROWSER" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
