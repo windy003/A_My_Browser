@@ -7,6 +7,10 @@ data class Tab(
     val id: Long = System.currentTimeMillis(),
     var webView: WebView? = null,
     var url: String? = null,
+    // 从外部打开本地文件时：WebView 实际加载的是缓存副本（loadedLocalUrl），
+    // 地址栏应显示用户传入的原始 URI（displayUrl），与 Chrome 的行为一致
+    var loadedLocalUrl: String? = null,
+    var displayUrl: String? = null,
     var title: String? = null,
     var thumbnail: Bitmap? = null,
     // window.open() 弹窗标签页对应的发起标签页 id：弹窗执行 window.close()

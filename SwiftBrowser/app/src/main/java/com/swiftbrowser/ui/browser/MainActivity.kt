@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
@@ -105,6 +106,8 @@ class MainActivity : AppCompatActivity() {
         set(value) { prefs.edit().putBoolean("t2s_enabled", value).apply() }
     // 缓存的转换 JS（包含字典）；首次需要时从 assets 加载
     private var t2sScriptCache: String? = null
+    // 纯文本文件（txt 等）的版本：不跳过 <pre>，否则正文不会被转换
+    private var t2sPlainTextScriptCache: String? = null
 
     // 桌面模式：使用桌面版 User-Agent 并以宽视口渲染
     private var desktopModeEnabled: Boolean
@@ -540,12 +543,12 @@ class MainActivity : AppCompatActivity() {
         temp?.delete()
     }
 
-    // 打开 MHTML：选择文件后复制到缓存目录并用 WebView 加载
+    // 打开本地文件：复制到缓存目录后用 WebView 加载
     private val openMhtmlLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            result.data?.data?.let { openMhtmlFromUri(it) }
+            result.data?.data?.let { openLocalUri(it) }
         }
     }
 
@@ -605,7 +608,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleIntent(intent: Intent) {
         val uri = intent.data ?: return
         when (uri.scheme) {
-            "file", "content" -> openMhtmlFromUri(uri)
+            "file", "content" -> openLocalUri(uri)
             else -> loadUrl(uri.toString())
         }
     }
@@ -642,14 +645,14 @@ class MainActivity : AppCompatActivity() {
 
         // 标签面板打开时只切换底层内容，不关闭面板
         if (binding.tabOverlay.visibility == View.VISIBLE) {
-            binding.etUrl.setText(tab.url ?: "")
+            binding.etUrl.setText(shownUrl(tab) ?: "")
             isShowingWebView = tab.url != null && !tab.homeOverWebPage
             return
         }
 
         // 更新地址栏；标签停在首页（首页作为历史记录）时切回来仍显示首页
         if (tab.url != null && !tab.homeOverWebPage) {
-            binding.etUrl.setText(tab.url)
+            binding.etUrl.setText(shownUrl(tab))
             showWebView()
         } else {
             showHomePage(fromWebPage = tab.homeOverWebPage)
@@ -719,6 +722,8 @@ class MainActivity : AppCompatActivity() {
             for (tab in tabs) {
                 val obj = org.json.JSONObject()
                 obj.put("url", tab.url ?: org.json.JSONObject.NULL)
+                obj.put("displayUrl", tab.displayUrl ?: org.json.JSONObject.NULL)
+                obj.put("loadedLocalUrl", tab.loadedLocalUrl ?: org.json.JSONObject.NULL)
                 obj.put("title", tab.title ?: org.json.JSONObject.NULL)
                 obj.put("scrollY", tab.webView?.scrollY ?: 0)
                 obj.put("bigFontMode", tab.bigFontModeEnabled)
@@ -741,11 +746,15 @@ class MainActivity : AppCompatActivity() {
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 val url = if (obj.isNull("url")) null else obj.optString("url").takeIf { it.isNotEmpty() }
+                val displayUrl = if (obj.isNull("displayUrl")) null else obj.optString("displayUrl").takeIf { it.isNotEmpty() }
+                val loadedLocalUrl = if (obj.isNull("loadedLocalUrl")) null else obj.optString("loadedLocalUrl").takeIf { it.isNotEmpty() }
                 val title = if (obj.isNull("title")) null else obj.optString("title").takeIf { it.isNotEmpty() }
                 val scrollY = obj.optInt("scrollY", 0)
                 val tab = Tab()
                 tab.webView = createWebView()
                 tab.url = url
+                tab.displayUrl = displayUrl
+                tab.loadedLocalUrl = loadedLocalUrl
                 tab.title = title
                 if (scrollY > 0) tab.pendingScrollRestore = scrollY
                 // 恢复放大字体模式（必须在 loadUrl 之前应用，document-start 脚本才能命中首次加载）
@@ -910,8 +919,13 @@ class MainActivity : AppCompatActivity() {
                     }
                     val tab = findTabByWebView(view) ?: return
                     tab.url = url
+                    // 跳转到非本地页面后不再显示原始 URI（file:// 加载的是缓存副本）
+                    if (url != null && url != "about:blank" && !url.startsWith("file:")) {
+                        tab.loadedLocalUrl = null
+                        tab.displayUrl = null
+                    }
                     if (tab == activeTab) {
-                        binding.etUrl.setText(url)
+                        binding.etUrl.setText(shownUrl(tab))
                         binding.progressBar.visibility = View.VISIBLE
                     }
                 }
@@ -921,8 +935,13 @@ class MainActivity : AppCompatActivity() {
                     val tab = findTabByWebView(view) ?: return
                     tab.url = url
                     tab.title = view?.title
+                    // 跳转到非本地页面后不再显示原始 URI（file:// 加载的是缓存副本）
+                    if (url != null && url != "about:blank" && !url.startsWith("file:")) {
+                        tab.loadedLocalUrl = null
+                        tab.displayUrl = null
+                    }
                     if (tab == activeTab) {
-                        binding.etUrl.setText(url)
+                        binding.etUrl.setText(shownUrl(tab))
                         binding.progressBar.visibility = View.GONE
                     }
                     // 放大字体模式：页面加载完成后再次确保重排样式和「设备宽度视口」已生效。
@@ -2827,18 +2846,24 @@ class MainActivity : AppCompatActivity() {
         val url = webView?.url ?: return false
         if (!url.startsWith("file://")) return false
         val path = url.removePrefix("file://")
-        if (!path.endsWith(".mht", ignoreCase = true)) return false
+        if (!isMhtmlPath(path)) return false
         val current = File(path)
         return if (enable) {
-            if (current.name.endsWith("_t2s.mht")) return true
-            val dst = File(current.parentFile, current.nameWithoutExtension + "_t2s.mht")
+            if (current.name.contains("_t2s.")) return true
+            val dst = convertedFileFor(current)
             if (current.exists() && convertMhtmlFile(current, dst)) {
                 webView.loadUrl("file://${dst.absolutePath}")
             }
             true
         } else {
-            if (current.name.endsWith("_t2s.mht")) {
-                val original = File(current.parentFile, current.name.removeSuffix("_t2s.mht") + ".mht")
+            val marker = "_t2s."
+            val idx = current.name.lastIndexOf(marker)
+            if (idx > 0) {
+                val original = File(
+                    current.parentFile,
+                    current.name.substring(0, idx) + "." +
+                        current.name.substring(idx + marker.length)
+                )
                 if (original.exists()) webView.loadUrl("file://${original.absolutePath}")
             }
             true
@@ -2848,14 +2873,22 @@ class MainActivity : AppCompatActivity() {
     private fun applyT2S(webView: WebView) {
         val url = webView.url
         // MHTML 文档被 WebView 置于 sandbox，脚本不会执行；繁转简在打开文件时已预处理
-        if (url != null && url.startsWith("file://") && url.substringBefore('?').endsWith(".mht", true)) {
+        if (url != null && url.startsWith("file://") && isMhtmlPath(url)) {
             return
         }
-        val script = t2sScriptCache ?: buildT2SScript().also { t2sScriptCache = it }
+        // 纯文本文件的内容在 <pre> 里，普通脚本会跳过 PRE，需改用不跳过 PRE 的版本
+        val plainText = url != null && url.startsWith("file://") &&
+            isPlainTextFile(url.substringBefore('?'), null)
+        val script = if (plainText) {
+            t2sPlainTextScriptCache
+                ?: buildT2SScript(skipPre = false).also { t2sPlainTextScriptCache = it }
+        } else {
+            t2sScriptCache ?: buildT2SScript(skipPre = true).also { t2sScriptCache = it }
+        }
         webView.evaluateJavascript(script, null)
     }
 
-    private fun buildT2SScript(): String {
+    private fun buildT2SScript(skipPre: Boolean = true): String {
         val dict = assets.open("t2s.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
         // 遍历 DOM 文本节点替换；用 MutationObserver 处理动态新增内容;
         // 跳过 <script>/<style>/<textarea>/<input>，避免破坏脚本与用户输入。
@@ -2884,7 +2917,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 return out;
               }
-              var SKIP = { SCRIPT: 1, STYLE: 1, TEXTAREA: 1, INPUT: 1, CODE: 1, PRE: 1 };
+              var SKIP = { SCRIPT: 1, STYLE: 1, TEXTAREA: 1, INPUT: 1, CODE: 1, PRE: ${if (skipPre) 1 else 0} };
               function walk(node) {
                 if (!node) return;
                 if (node.nodeType === 3) {
@@ -2952,6 +2985,11 @@ class MainActivity : AppCompatActivity() {
     private fun loadUrl(url: String) {
         Log.d("OAuthDebug", "loadUrl called url=$url")
         if (url.isEmpty()) return
+        // 主动导航到新地址时，结束本地文件原始 URI 的显示
+        activeTab?.let {
+            it.loadedLocalUrl = null
+            it.displayUrl = null
+        }
         showWebView()
         activeTab?.webView?.loadUrl(url)
     }
@@ -3008,28 +3046,120 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openMhtmlFromUri(uri: Uri) {
+    /**
+     * 打开外部传入的本地文件（content:// 或 file://）。
+     * WebView 无法直接加载 content:// 的 MHTML，所以统一复制到缓存再以 file:// 加载；
+     * 但地址栏显示用户传入的原始 URI，与 Chrome 的行为保持一致。
+     */
+    private fun openLocalUri(uri: Uri) {
         try {
             val stamp = System.currentTimeMillis()
-            val tempFile = java.io.File(cacheDir, "open_$stamp.mht")
+            val displayName = resolveDisplayName(uri) ?: "file"
+            val mime = if (uri.scheme == "content") contentResolver.getType(uri) else null
+            val isMhtml = isMhtmlFile(displayName, mime)
+
+            val tempFile = java.io.File(
+                cacheDir, buildCacheFileName(stamp, displayName, mime, isMhtml)
+            )
             contentResolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { input.copyTo(it) }
             } ?: run {
                 Toast.makeText(this, "无法读取文件", Toast.LENGTH_SHORT).show()
                 return
             }
-            // MHTML 在 WebView 里是 sandbox 文档，脚本被禁用，繁转简只能预先改文件
+            // MHTML 在 WebView 里是 sandbox 文档，脚本被禁用，繁转简只能预先改文件；
+            // 纯文本文件交给页面加载后的 JS 转换，不需要在这里预处理
             var loadFile = tempFile
-            if (t2sEnabled) {
-                val converted = java.io.File(cacheDir, "open_${stamp}_t2s.mht")
+            if (t2sEnabled && (isMhtml || !isPlainTextFile(displayName, mime))) {
+                val converted = convertedFileFor(tempFile)
                 if (convertMhtmlFile(tempFile, converted)) loadFile = converted
             }
             showWebView()
-            Log.d("T2S", "openMhtml load=${loadFile.name}")
-            activeTab?.webView?.loadUrl("file://${loadFile.absolutePath}")
+            Log.d("T2S", "openLocalUri load=${loadFile.name} display=$uri")
+            val loadedUrl = "file://${loadFile.absolutePath}"
+            activeTab?.let { tab ->
+                tab.loadedLocalUrl = loadedUrl
+                tab.displayUrl = uri.toString()
+            }
+            activeTab?.webView?.loadUrl(loadedUrl)
         } catch (e: Exception) {
             Toast.makeText(this, "打开失败: ${e.message}", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /** 取原始文件名（用于缓存文件命名和地址栏显示） */
+    private fun resolveDisplayName(uri: Uri): String? {
+        if (uri.scheme == "content") {
+            try {
+                contentResolver.query(
+                    uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+                )?.use { cursor ->
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && cursor.moveToFirst()) {
+                        cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { return it }
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun isMhtmlFile(name: String, mime: String?): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext == "mht" || ext == "mhtml" ||
+            mime == "multipart/related" ||
+            mime == "message/rfc822" ||
+            mime == "application/x-mimearchive"
+    }
+
+    /** 缓存文件路径是否为 MHTML（.mht 或 .mhtml） */
+    private fun isMhtmlPath(path: String): Boolean {
+        val ext = path.substringBefore('?').substringAfterLast('.', "").lowercase()
+        return ext == "mht" || ext == "mhtml"
+    }
+
+    /** 纯文本类文件（WebView 会把它渲染进 <pre>，繁转简需要不跳过 PRE 的脚本） */
+    private fun isPlainTextFile(name: String, mime: String?): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext in setOf(
+                "txt", "log", "md", "csv", "json", "xml",
+                "js", "css", "java", "kt", "py", "c", "cpp", "h"
+            )
+        ) return true
+        return mime?.startsWith("text/") == true
+    }
+
+    /** 预处理后的副本文件名：保留原扩展名，并加上 _t2s 标记 */
+    private fun convertedFileFor(src: File): File {
+        val ext = src.extension.ifEmpty { "mht" }
+        return File(src.parentFile, src.nameWithoutExtension + "_t2s." + ext)
+    }
+
+    /** 缓存副本沿用原始文件名和扩展名，避免 txt 也被命名成 .mht */
+    private fun buildCacheFileName(
+        stamp: Long, displayName: String, mime: String?, isMhtml: Boolean
+    ): String {
+        val safeName = displayName
+            .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]"), "_")
+            .trim()
+            .take(80)
+            .ifBlank { "file" }
+        val base = safeName.substringBeforeLast('.', safeName).ifBlank { "file" }
+        var ext = safeName.substringAfterLast('.', "")
+        if (ext.isEmpty()) {
+            ext = when {
+                isMhtml -> "mhtml"
+                mime != null -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: ""
+                else -> ""
+            }
+        }
+        return if (ext.isNotEmpty()) "open_${stamp}_$base.$ext" else "open_${stamp}_$base"
+    }
+
+    /** 地址栏应显示的 URL：本地文件显示原始 URI，其余显示真实 URL */
+    private fun shownUrl(tab: Tab): String? {
+        val display = tab.displayUrl
+        return if (display != null && tab.url?.startsWith("file:") == true) display else tab.url
     }
 
     /**
