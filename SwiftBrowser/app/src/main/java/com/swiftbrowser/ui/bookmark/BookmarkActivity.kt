@@ -32,6 +32,7 @@ import com.swiftbrowser.util.FaviconProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 class BookmarkActivity : AppCompatActivity() {
 
@@ -206,6 +207,50 @@ class BookmarkActivity : AppCompatActivity() {
         binding.rvBookmarks.layoutManager = LinearLayoutManager(this)
         binding.rvBookmarks.adapter = adapter
         setupSwipeToDelete()
+        setupListProgressBar()
+    }
+
+    /**
+     * 右侧列表进度条：随 RecyclerView 滚动同步位置，按住滑块上下拖动可按比例跳转。
+     * 复用网页阅读进度条的交互（静止时收成细线，滚动/拖动时变粗），
+     * 只有按在滑块上才接管手势，其余区域的事件继续交给列表处理。
+     */
+    private fun setupListProgressBar() {
+        binding.bookmarkScrollBar.onDragTo = { progress -> scrollBookmarksTo(progress) }
+        binding.rvBookmarks.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                updateBookmarkScrollBar()
+            }
+        })
+        // 数据变化/首次载入后布局完成时刷新一次，保证初始进度和滑块长度正确
+        binding.rvBookmarks.viewTreeObserver.addOnGlobalLayoutListener {
+            updateBookmarkScrollBar()
+        }
+    }
+
+    /** 根据列表当前滚动位置刷新右侧进度条 */
+    private fun updateBookmarkScrollBar() {
+        val rv = binding.rvBookmarks
+        if (rv.visibility != View.VISIBLE) {
+            binding.bookmarkScrollBar.reset()
+            return
+        }
+        // 使用 RecyclerView（View）的滚动量 API，内部会委托给 LayoutManager
+        binding.bookmarkScrollBar.update(
+            rv.computeVerticalScrollOffset(),
+            rv.computeVerticalScrollExtent(),
+            rv.computeVerticalScrollRange()
+        )
+    }
+
+    /** 拖动进度条时按比例滚动列表（与进度条使用同一套滚动量计算，保证不跳变） */
+    private fun scrollBookmarksTo(progress: Float) {
+        val rv = binding.rvBookmarks
+        val maxScroll = (
+            rv.computeVerticalScrollRange() - rv.computeVerticalScrollExtent()
+        ).coerceAtLeast(0)
+        val targetOffset = (maxScroll * progress).roundToInt()
+        rv.scrollBy(0, targetOffset - rv.computeVerticalScrollOffset())
     }
 
     /**

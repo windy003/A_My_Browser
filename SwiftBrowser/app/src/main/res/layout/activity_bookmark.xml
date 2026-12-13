@@ -120,24 +120,36 @@
 
     </LinearLayout>
 
-    <androidx.recyclerview.widget.RecyclerView
-        android:id="@+id/rvBookmarks"
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1"
-        android:clipToPadding="false"
-        android:padding="8dp" />
+        android:layout_weight="1">
 
-    <TextView
-        android:id="@+id/tvEmpty"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:gravity="center"
-        android:text="@string/no_bookmarks"
-        android:textColor="@color/gray_medium"
-        android:textSize="18sp"
-        android:visibility="gone" />
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/rvBookmarks"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:padding="8dp" />
+
+        <TextView
+            android:id="@+id/tvEmpty"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:text="@string/no_bookmarks"
+            android:textColor="@color/gray_medium"
+            android:textSize="18sp"
+            android:visibility="gone" />
+
+        <!-- 书签列表进度条：贴右侧，随列表滚动显示位置，静止时细、滚动时变粗，可拖动快速跳转 -->
+        <com.swiftbrowser.ui.browser.ScrollProgressBar
+            android:id="@+id/bookmarkScrollBar"
+            android:layout_width="24dp"
+            android:layout_height="match_parent"
+            android:layout_gravity="end" />
+
+    </FrameLayout>
 
     <!-- 批量操作栏 -->
     <LinearLayout
