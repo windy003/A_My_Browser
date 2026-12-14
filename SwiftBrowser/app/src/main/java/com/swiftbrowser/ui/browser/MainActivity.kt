@@ -307,6 +307,8 @@ class MainActivity : AppCompatActivity() {
             '.pb-post-text',
             // 首页信息流里帖子正文就是 span.text（百度 COS 设计体系的通用文本类）
             'span.text',
+            // 帖子卡片标题（如 <span data-v-xxx class="title-text">…</span>）
+            '.title-text',
             '.feed-item-content',
             '.feed-content',
             '.d_post_content',
@@ -369,6 +371,7 @@ class MainActivity : AppCompatActivity() {
                   var lh = parseFloat(cs.lineHeight);
                   el.__swiftTiebaOrigFS = fs;
                   el.__swiftTiebaOrigLH = (isFinite(lh) && lh > 0) ? lh : fs * 1.5;
+                  el.__swiftTiebaDisplay = cs.display;
                 }
                 targets.push(el);
               }
@@ -379,15 +382,37 @@ class MainActivity : AppCompatActivity() {
               var applied = node.__swiftTiebaOrigFS * scale;
               node.style.setProperty('font-size', applied + 'px', 'important');
               node.style.setProperty('line-height', (node.__swiftTiebaOrigLH * scale) + 'px', 'important');
+              // 原页面常用「单行 + 省略号」或 line-clamp 限制标题，放大后必须解除，才能完整换行显示
+              node.style.setProperty('white-space', 'normal', 'important');
+              node.style.setProperty('text-overflow', 'clip', 'important');
+              node.style.setProperty('-webkit-line-clamp', 'unset', 'important');
+              node.style.setProperty('overflow', 'visible', 'important');
+              node.style.setProperty('height', 'auto', 'important');
+              node.style.setProperty('max-height', 'none', 'important');
               node.style.setProperty('overflow-wrap', 'break-word', 'important');
               node.style.setProperty('word-break', 'break-word', 'important');
+              if (node.__swiftTiebaDisplay === '-webkit-box' || node.__swiftTiebaDisplay === 'flex') {
+                // 旧式多行截断（display:-webkit-box + line-clamp）解除后改回普通块，避免仍被压成一行
+                node.style.setProperty('display', 'block', 'important');
+              }
               node.__swiftTiebaAppliedFS = applied;
             }
             // 第三遍：固定高度的容器改为自动增高，放大的文字就不会溢出压住下面的内容。
             // 可滚动容器（overflow auto/scroll）保持原样，避免破坏虚拟列表之类的滚动区域。
             function repairBox(box) {
               if (!(box.clientHeight > 0)) return;
-              var oy = getComputedStyle(box).overflowY;
+              var cs = getComputedStyle(box);
+              // 卡片的标题容器也常带单行省略/多行截断，一并解除，让文字完整换行
+              if (cs.whiteSpace === 'nowrap' &&
+                  (cs.overflow === 'hidden' || cs.textOverflow === 'ellipsis')) {
+                box.style.setProperty('white-space', 'normal', 'important');
+                box.style.setProperty('text-overflow', 'clip', 'important');
+              }
+              if (cs.webkitLineClamp && cs.webkitLineClamp !== 'none') {
+                box.style.setProperty('-webkit-line-clamp', 'unset', 'important');
+                box.style.setProperty('display', 'block', 'important');
+              }
+              var oy = cs.overflowY;
               if (oy === 'auto' || oy === 'scroll') return;
               if (box.scrollHeight > box.clientHeight + 2) {
                 box.style.setProperty('height', 'auto', 'important');
