@@ -660,6 +660,10 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var originalOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
+    // 贴吧页面里 window.open()/target=_blank 要改到当前标签打开：
+    // 用一个临时 WebView 接收弹窗、探测出目标 URL 后再在当前标签加载
+    private var tiebaPopupProbe: WebView? = null
+
     // 当前标签的快捷访问
     private val currentUrl: String? get() = activeTab?.url
     private val currentTitle: String? get() = activeTab?.title
@@ -769,6 +773,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        tiebaPopupProbe?.let { probe ->
+            tiebaPopupProbe = null
+            try { probe.destroy() } catch (_: Exception) { }
+        }
         for (tab in tabs) {
             tab.webView?.let { webView ->
                 bigFontScripts.remove(webView)?.remove()
@@ -1410,6 +1418,13 @@ class MainActivity : AppCompatActivity() {
                     resultMsg: android.os.Message?
                 ): Boolean {
                     Log.d("OAuthDebug", "onCreateWindow fired, isDialog=$isDialog isUserGesture=$isUserGesture")
+                    // 贴吧页面（tieba.baidu.com 任意页面）里通过 target=_blank / window.open()
+                    // 打开的链接，一律在当前标签里加载，不再新建标签。
+                    val openerTab = findTabByWebView(view)
+                    val openerUrl = view?.url ?: openerTab?.url
+                    if (isTiebaUrl(openerUrl)) {
+                        if (openPopupInCurrentTab(openerTab, resultMsg)) return true
+                    }
                     // 直接把 window.open() 弹窗放进一个新标签页，复用完整配置的 WebView 实例。
                     // 之前用一次性临时 WebView 探测目标 URL、再销毁重建到另一个 WebView 里的做法，
                     // 会丢失 window.open() 返回给网页 JS 的窗口引用，导致 Google 登录流程最后一步
@@ -1493,6 +1508,74 @@ class MainActivity : AppCompatActivity() {
             }
 
         }
+    }
+
+    /**
+     * 把贴吧页面里 target=_blank / window.open() 打开的链接加载到当前标签。
+     * onCreateWindow 本身拿不到目标 URL，所以先交给一个临时 WebView 接收弹窗请求，
+     * 在它开始导航时读出 URL，再用发起请求的标签加载，最后销毁临时 WebView。
+     */
+    private fun openPopupInCurrentTab(openerTab: Tab?, resultMsg: android.os.Message?): Boolean {
+        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+        val targetTab = openerTab ?: activeTab ?: return false
+        val probe = WebView(this)
+        probe.settings.javaScriptEnabled = true
+        tiebaPopupProbe = probe
+        var handled = false
+
+        fun finishWith(url: String?) {
+            if (handled) return
+            // about:blank 是弹窗的初始空页，继续等真正的目标地址
+            if (url.isNullOrEmpty() || url == "about:blank") return
+            handled = true
+            if (tiebaPopupProbe === probe) tiebaPopupProbe = null
+            probe.stopLoading()
+            probe.post { try { probe.destroy() } catch (_: Exception) { } }
+
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                // 与普通导航一致：广告域名直接丢弃
+                val host = try { Uri.parse(url).host?.lowercase() } catch (_: Exception) { null }
+                if (host != null && isAdHost(host)) return
+                // 在当前标签打开；发起页不是激活标签时先切回去
+                if (activeTab != targetTab) switchToTab(targetTab) else showWebView()
+                targetTab.webView?.let { webView ->
+                    applyTiebaModeForUrl(webView, url)
+                    webView.loadUrl(url)
+                }
+            } else if (!url.startsWith("javascript:", ignoreCase = true)) {
+                // 非 http 链接（intent://、应用商店等）交给系统处理
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (_: Exception) { }
+            }
+        }
+
+        probe.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                finishWith(request?.url?.toString())
+                return true
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                finishWith(url)
+            }
+        }
+
+        transport.webView = probe
+        resultMsg.sendToTarget()
+
+        // 兜底：window.open() 后临时 WebView 若一直没导航，4 秒后回收，避免泄漏
+        probe.postDelayed({
+            if (!handled && tiebaPopupProbe === probe) {
+                tiebaPopupProbe = null
+                try { probe.destroy() } catch (_: Exception) { }
+            }
+        }, 4000)
+        return true
     }
 
     // ==================== 长按图片下载 ====================
