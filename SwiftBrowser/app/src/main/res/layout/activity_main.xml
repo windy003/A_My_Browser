@@ -367,6 +367,72 @@
 
 </LinearLayout>
 
+<!-- 百度贴吧字体调整浮条：点击菜单「百度帖子字体调整」后出现在屏幕上方 -->
+<LinearLayout
+    android:id="@+id/tiebaFontBar"
+    android:layout_width="wrap_content"
+    android:layout_height="44dp"
+    android:layout_gravity="top|center_horizontal"
+    android:layout_marginTop="64dp"
+    android:background="@drawable/bg_tieba_font_bar"
+    android:elevation="12dp"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="6dp"
+    android:paddingEnd="2dp"
+    android:visibility="gone">
+
+    <TextView
+        android:id="@+id/tiebaFontMinus"
+        android:layout_width="44dp"
+        android:layout_height="36dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:clickable="true"
+        android:contentDescription="缩小字体"
+        android:focusable="true"
+        android:gravity="center"
+        android:text="A−"
+        android:textColor="@color/text_primary"
+        android:textSize="18sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tiebaFontValue"
+        android:layout_width="wrap_content"
+        android:layout_height="match_parent"
+        android:gravity="center"
+        android:minWidth="64dp"
+        android:text="250%"
+        android:textColor="@color/accent"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tiebaFontPlus"
+        android:layout_width="44dp"
+        android:layout_height="36dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:clickable="true"
+        android:contentDescription="放大字体"
+        android:focusable="true"
+        android:gravity="center"
+        android:text="A＋"
+        android:textColor="@color/text_primary"
+        android:textSize="18sp"
+        android:textStyle="bold" />
+
+    <ImageButton
+        android:id="@+id/tiebaFontClose"
+        android:layout_width="36dp"
+        android:layout_height="36dp"
+        android:layout_marginStart="2dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="关闭字体调整"
+        android:src="@drawable/ic_close"
+        app:tint="@color/gray_dark" />
+
+</LinearLayout>
+
 <!-- 全屏视频容器 -->
 <FrameLayout
     android:id="@+id/customViewContainer"

@@ -114,6 +114,21 @@ class MainActivity : AppCompatActivity() {
         get() = prefs.getBoolean("desktop_mode_enabled", false)
         set(value) { prefs.edit().putBoolean("desktop_mode_enabled", value).apply() }
 
+    // 百度贴吧模式：开启后打开贴吧页面自动进入桌面版，并把帖子字体放得特别大，
+    // 这样在「概览」（整页缩放到屏宽）下也能直接读帖子。仅作用于贴吧页面。
+    private var tiebaModeEnabled: Boolean
+        get() = prefs.getBoolean("tieba_mode_enabled", false)
+        set(value) { prefs.edit().putBoolean("tieba_mode_enabled", value).apply() }
+    // 百度贴吧模式下的帖子字号百分比（贴吧桌面页缩放到屏宽后，需要放大字体才看得清）
+    private var tiebaFontZoom: Int
+        get() = prefs.getInt("tieba_font_zoom", TIEBA_DEFAULT_TEXT_ZOOM)
+            .coerceIn(TIEBA_MIN_TEXT_ZOOM, TIEBA_MAX_TEXT_ZOOM)
+        set(value) {
+            prefs.edit()
+                .putInt("tieba_font_zoom", value.coerceIn(TIEBA_MIN_TEXT_ZOOM, TIEBA_MAX_TEXT_ZOOM))
+                .apply()
+        }
+
     // 放大字体模式：只放大字号（不整体缩放画面），依赖网页自适应宽度自动屏内换行，避免横向溢出。
     // 每个标签页独立开关（存于 Tab.bigFontModeEnabled），不做全局统一配置。
     // 系统 WebView 内核的 Chrome 主版本号，用于拼出与真实 Chrome 一致的 User-Agent
@@ -141,6 +156,8 @@ class MainActivity : AppCompatActivity() {
     private val bigFontScripts = HashMap<WebView, ScriptHandler>()
     // 放大字体模式下为各 WebView 注册的「强制设备宽度 viewport」脚本句柄
     private val bigFontViewportScripts = HashMap<WebView, ScriptHandler>()
+    // 百度贴吧模式下为各 WebView 注册的「只放大正文」脚本句柄
+    private val tiebaFontScripts = HashMap<WebView, ScriptHandler>()
     // 把网页 viewport 宽度强制为桌面宽度的脚本（渲染前注入）
     private val desktopViewportScript: String by lazy {
         """
@@ -253,6 +270,162 @@ class MainActivity : AppCompatActivity() {
         (function() {
           var el = document.getElementById('__swift_big_font_reflow__');
           if (el && el.parentNode) el.parentNode.removeChild(el);
+        })();
+        """.trimIndent()
+    }
+
+    // ==================== 百度贴吧模式：只放大帖子正文 ====================
+    // 不再使用 WebView 的 textZoom（它会把作者、吧名、按钮、侧栏一起放大），
+    // 改为在页面内只对「帖子正文容器」里的文字按比例放大：
+    //   .pb-content-wrap   贴吧新版（CSR）主帖正文
+    //   .d_post_content / .core_reply_content 等  旧版正文
+    // 作者、标题、按钮、侧栏都不在匹配范围内，因此保持原样、不会被放大或遮盖。
+    // 同时把正文里固定高度/行高的容器改为随文字自动撑高，避免文字压叠。
+    private fun tiebaContentFontScript(scale: Double): String {
+        return """
+        (function() {
+          if (window.top !== window) return;
+          var SCALE = $scale;
+          // 脚本会被重复注入（页面加载完成、调整字号时），只安装一次；
+          // 后续注入直接复用已安装的函数，避免叠加多个 MutationObserver。
+          if (window.__swiftTiebaFontInstalled__) {
+            try { window.__swiftTiebaApplyScale(SCALE); } catch (e) {}
+            return;
+          }
+          window.__swiftTiebaFontInstalled__ = true;
+          // 只匹配帖子正文容器：作者、吧名、标题、按钮、侧栏都不在其中
+          var SELECTOR = [
+            '.pb-content-wrap',
+            '.pb-content',
+            '.pb-post-content',
+            '.pb-comment-content',
+            '.pb-reply-content',
+            '.pb-floor-content',
+            '.pb-feed-item-content',
+            '.pb-feed-content',
+            '.pb-thread-content',
+            '.pb-post-text',
+            // 首页信息流里帖子正文就是 span.text（百度 COS 设计体系的通用文本类）
+            'span.text',
+            '.feed-item-content',
+            '.feed-content',
+            '.d_post_content',
+            '.j_d_post_content',
+            '.core_reply_content',
+            '.lzl_content_main',
+            '.j_lzl_content',
+            '.post-content',
+            '.post_content'
+          ].join(',');
+
+          function hasOwnText(el) {
+            for (var i = 0; i < el.childNodes.length; i++) {
+              var n = el.childNodes[i];
+              if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0) return true;
+            }
+            return false;
+          }
+
+          function isSkipped(tag) {
+            return tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' ||
+              tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS' || tag === 'IFRAME' ||
+              tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SVG';
+          }
+
+          // 取元素「放大前」的字号。动态插入的元素可能已经继承了被放大后的字号：
+          // 若当前字号 == 最近一个已缩放祖先的当前字号，说明是继承来的，原始字号取祖先保存的值，
+          // 避免新内容被反复放大。
+          function originalFontSize(el) {
+            var cs = getComputedStyle(el);
+            var fs = parseFloat(cs.fontSize);
+            if (!(fs > 0)) return 0;
+            for (var p = el.parentElement; p; p = p.parentElement) {
+              if (p.__swiftTiebaAppliedFS != null) {
+                if (Math.abs(fs - p.__swiftTiebaAppliedFS) < 0.6) return p.__swiftTiebaOrigFS;
+                break;
+              }
+            }
+            return fs;
+          }
+
+          function applyScale(scale) {
+            window.__swiftTiebaScale = scale;
+            if (!document.body) return;
+            var roots = document.querySelectorAll(SELECTOR);
+            var targets = [];
+            // 第一遍：记录所有元素的原始字号。必须在改任何内联样式之前完成，
+            // 否则子元素读到的会是父元素放大后的字号，导致指数级放大。
+            for (var r = 0; r < roots.length; r++) {
+              var root = roots[r];
+              var all = root.getElementsByTagName('*');
+              for (var i = -1; i < all.length; i++) {
+                var el = i < 0 ? root : all[i];
+                if (isSkipped(el.tagName)) continue;
+                if (el !== root && !hasOwnText(el)) continue;
+                if (el.__swiftTiebaOrigFS == null) {
+                  var fs = originalFontSize(el);
+                  if (!(fs > 0)) continue;
+                  var cs = getComputedStyle(el);
+                  var lh = parseFloat(cs.lineHeight);
+                  el.__swiftTiebaOrigFS = fs;
+                  el.__swiftTiebaOrigLH = (isFinite(lh) && lh > 0) ? lh : fs * 1.5;
+                }
+                targets.push(el);
+              }
+            }
+            // 第二遍：应用字号与行高（行高同步放大，文字才不会上下压叠）
+            for (var t = 0; t < targets.length; t++) {
+              var node = targets[t];
+              var applied = node.__swiftTiebaOrigFS * scale;
+              node.style.setProperty('font-size', applied + 'px', 'important');
+              node.style.setProperty('line-height', (node.__swiftTiebaOrigLH * scale) + 'px', 'important');
+              node.style.setProperty('overflow-wrap', 'break-word', 'important');
+              node.style.setProperty('word-break', 'break-word', 'important');
+              node.__swiftTiebaAppliedFS = applied;
+            }
+            // 第三遍：固定高度的容器改为自动增高，放大的文字就不会溢出压住下面的内容。
+            // 可滚动容器（overflow auto/scroll）保持原样，避免破坏虚拟列表之类的滚动区域。
+            function repairBox(box) {
+              if (!(box.clientHeight > 0)) return;
+              var oy = getComputedStyle(box).overflowY;
+              if (oy === 'auto' || oy === 'scroll') return;
+              if (box.scrollHeight > box.clientHeight + 2) {
+                box.style.setProperty('height', 'auto', 'important');
+                box.style.setProperty('max-height', 'none', 'important');
+              }
+            }
+            for (var r2 = 0; r2 < roots.length; r2++) {
+              var root2 = roots[r2];
+              // 正文元素自身和它的祖先（卡片、标题行等）都可能写死高度
+              var up = root2;
+              for (var d = 0; up && d < 8; d++, up = up.parentElement) repairBox(up);
+              // 正文内部的容器
+              var all2 = root2.getElementsByTagName('*');
+              for (var m = 0; m < all2.length; m++) repairBox(all2[m]);
+            }
+          }
+          window.__swiftTiebaApplyScale = applyScale;
+          applyScale(SCALE);
+
+          var pending = false;
+          function schedule() {
+            if (pending) return;
+            pending = true;
+            setTimeout(function() {
+              pending = false;
+              applyScale(window.__swiftTiebaScale || SCALE);
+            }, 500);
+          }
+          function applyNow() { applyScale(window.__swiftTiebaScale || SCALE); }
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', applyNow);
+          } else {
+            applyNow();
+          }
+          window.addEventListener('load', function() { applyNow(); setTimeout(applyNow, 1000); });
+          try {
+            new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+          } catch (e) {}
         })();
         """.trimIndent()
     }
@@ -466,6 +639,11 @@ class MainActivity : AppCompatActivity() {
         // 放大字体模式下双指捏合调节字号的上下限
         private const val MIN_TEXT_ZOOM = 50
         private const val MAX_TEXT_ZOOM = 300
+        // 百度贴吧模式的默认帖子字号、可调范围与每次 +/− 的步进
+        private const val TIEBA_DEFAULT_TEXT_ZOOM = 250
+        private const val TIEBA_MIN_TEXT_ZOOM = 100
+        private const val TIEBA_MAX_TEXT_ZOOM = 500
+        private const val TIEBA_FONT_ZOOM_STEP = 20
     }
 
     // ==================== 多标签 ====================
@@ -567,6 +745,7 @@ class MainActivity : AppCompatActivity() {
         setupUrlBar()
         setupBottomBar()
         setupMenuButton()
+        setupTiebaFontBar()
         setupTabManager()
         setupFindInPage()
         setupKeyboardListener()
@@ -594,6 +773,7 @@ class MainActivity : AppCompatActivity() {
             tab.webView?.let { webView ->
                 bigFontScripts.remove(webView)?.remove()
                 bigFontViewportScripts.remove(webView)?.remove()
+                tiebaFontScripts.remove(webView)?.remove()
                 desktopScripts.remove(webView)?.remove()
                 webView.destroy()
             }
@@ -680,6 +860,7 @@ class MainActivity : AppCompatActivity() {
         tab.webView?.let { desktopScripts.remove(it) }
         tab.webView?.let { bigFontScripts.remove(it)?.remove() }
         tab.webView?.let { bigFontViewportScripts.remove(it)?.remove() }
+        tab.webView?.let { tiebaFontScripts.remove(it)?.remove() }
         tab.webView?.destroy()
 
         if (tab == activeTab) {
@@ -765,7 +946,12 @@ class MainActivity : AppCompatActivity() {
                     tab.webView?.let { applyBigFontMode(it, true, tab.bigFontTextZoom) }
                 }
                 tabs.add(tab)
-                if (url != null) tab.webView?.loadUrl(url)
+                if (url != null) {
+                    tab.webView?.let { webView ->
+                        applyTiebaModeForUrl(webView, url)
+                        webView.loadUrl(url)
+                    }
+                }
             }
             val activeIndex = prefs.getInt("saved_active_tab_index", 0).coerceIn(0, tabs.size - 1)
             switchToTab(tabs[activeIndex])
@@ -902,18 +1088,23 @@ class MainActivity : AppCompatActivity() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     Log.d("OAuthDebug", "onPageStarted url=$url view=${view?.hashCode()}")
+                    // 百度贴吧模式：在页面开始加载时根据目标 URL 切换桌面/普通渲染。
+                    // 导航前的 loadUrl / shouldOverrideUrlLoading 已经预先切换过 UA；
+                    // 这里再兜底一次（服务器重定向等场景），保证贴吧页一定走桌面配置。
+                    if (view != null) applyTiebaModeForUrl(view, url)
                     // 桌面模式视口注入的回退路径：设备不支持 DOCUMENT_START_SCRIPT 时，
                     // 在页面开始加载时尽早注入（可能有轻微闪烁，但能命中桌面布局）。
-                    if (desktopModeEnabled && view != null &&
+                    if (view != null && isDesktopRenderingActive(view) &&
                         !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                         view.evaluateJavascript(desktopViewportScript, null)
                     }
                     // 放大字体模式重排样式的回退路径：设备不支持 DOCUMENT_START_SCRIPT 时，
                     // 在页面开始加载时尽早注入（脚本会在 DOMContentLoaded 前后自行重试）。
-                    if (view != null && findTabByWebView(view)?.bigFontModeEnabled == true &&
-                        !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    if (view != null && findTabByWebView(view)?.let {
+                            it.bigFontModeEnabled || it.tiebaModeActive
+                        } == true && !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                         view.evaluateJavascript(bigFontReflowScript, null)
-                        if (!desktopModeEnabled) {
+                        if (!isDesktopRenderingActive(view)) {
                             view.evaluateJavascript(bigFontViewportScript, null)
                         }
                     }
@@ -946,11 +1137,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     // 放大字体模式：页面加载完成后再次确保重排样式和「设备宽度视口」已生效。
                     // 脚本幂等，重复执行不会累积节点；也能兜住 SPA 重置 viewport 的情况。
-                    if (tab.bigFontModeEnabled && view != null) {
+                    if (!tab.tiebaModeActive && tab.bigFontModeEnabled && view != null) {
                         view.evaluateJavascript(bigFontReflowScript, null)
-                        if (!desktopModeEnabled) {
+                        if (!isDesktopRenderingActive(view)) {
                             view.evaluateJavascript(bigFontViewportScript, null)
                         }
+                    }
+                    // 百度贴吧模式：页面加载完成后再次强制桌面视口 + 注入大字体重排样式。
+                    // 即使 UA 因导航时序没赶在本页请求前生效，这一步也能把页面拉回桌面布局。
+                    if (tab.tiebaModeActive && view != null) {
+                        view.evaluateJavascript(desktopViewportScript, null)
+                        view.evaluateJavascript(bigFontReflowScript, null)
+                        // 不支持 document-start 的设备靠这里补注入；支持时也只是用当前字号重新应用一次
+                        view.evaluateJavascript(tiebaContentFontScript(tiebaFontZoom / 100.0), null)
                     }
                     // 恢复上次退出前保存的阅读进度（仅消费一次，避免后续跳转/刷新被误恢复）
                     tab.pendingScrollRestore?.let { restoreY ->
@@ -1063,6 +1262,9 @@ class MainActivity : AppCompatActivity() {
                     if (isAdHost(host)) {
                         return true // 阻止跳转到广告页面
                     }
+                    // 点击链接跳转到贴吧（或其他站点）时，在请求真正发出前切换好
+                    // 贴吧模式的桌面 UA / 视口，否则这次加载会先拿到手机版页面。
+                    if (view != null) applyTiebaModeForUrl(view, url)
                     return false
                 }
 
@@ -2187,6 +2389,12 @@ class MainActivity : AppCompatActivity() {
             val bigFontModeItem = popup.menu.findItem(R.id.action_big_font_mode_toggle)
             bigFontModeItem.title = "放大字体模式(当前标签):" + if (activeTab?.bigFontModeEnabled == true) "开" else "关"
 
+            val tiebaModeItem = popup.menu.findItem(R.id.action_tieba_mode_toggle)
+            tiebaModeItem.title = "百度贴吧模式:" + if (tiebaModeEnabled) "开" else "关"
+
+            val tiebaFontItem = popup.menu.findItem(R.id.action_tieba_font_adjust)
+            tiebaFontItem.title = "百度帖子字体调整(${tiebaFontZoom}%)"
+
             popup.setOnMenuItemClickListener { item ->
                 when (item.itemId) {
                     R.id.action_find_in_page -> {
@@ -2293,8 +2501,46 @@ class MainActivity : AppCompatActivity() {
                         for (tab in tabs) {
                             tab.webView?.let { webView ->
                                 applyDesktopMode(webView, desktopModeEnabled)
+                                // 贴吧页始终走桌面模式：全局桌面模式关闭时也要重新套回贴吧配置
+                                if (tab.tiebaModeActive) applyTiebaPageMode(webView)
                                 webView.reload()
                             }
+                        }
+                        true
+                    }
+                    R.id.action_tieba_mode_toggle -> {
+                        tiebaModeEnabled = !tiebaModeEnabled
+                        Toast.makeText(
+                            this,
+                            "百度贴吧模式已" + if (tiebaModeEnabled) "开启（打开贴吧自动桌面版+大字体）" else "关闭",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        for (tab in tabs) {
+                            val webView = tab.webView ?: continue
+                            if (tiebaModeEnabled && isTiebaUrl(tab.url)) {
+                                // 开启：当前就在贴吧的标签立即切桌面+大字并重新加载（桌面 UA 需在请求前生效）
+                                applyTiebaPageMode(webView)
+                                webView.reload()
+                            } else if (!tiebaModeEnabled && tab.tiebaModeActive) {
+                                // 关闭：把贴吧页恢复成普通模式
+                                tab.tiebaModeActive = false
+                                unregisterTiebaContentFont(webView)
+                                applyDesktopMode(webView, desktopModeEnabled)
+                                applyBigFontMode(webView, tab.bigFontModeEnabled, tab.bigFontTextZoom)
+                                webView.reload()
+                            }
+                        }
+                        if (!tiebaModeEnabled) binding.tiebaFontBar.visibility = View.GONE
+                        true
+                    }
+                    R.id.action_tieba_font_adjust -> {
+                        if (!tiebaModeEnabled) {
+                            Toast.makeText(this, "请先开启百度贴吧模式", Toast.LENGTH_SHORT).show()
+                        } else {
+                            // 再次点击菜单项可收起，屏幕上方出现 A− / A＋ 调整条
+                            val show = binding.tiebaFontBar.visibility != View.VISIBLE
+                            binding.tiebaFontBar.visibility = if (show) View.VISIBLE else View.GONE
+                            if (show) updateTiebaFontBarLabel()
                         }
                         true
                     }
@@ -2310,7 +2556,14 @@ class MainActivity : AppCompatActivity() {
                                 Toast.LENGTH_SHORT
                             ).show()
                             // 只对当前标签页实时生效，其他标签页不受影响，无需重新加载
-                            tab.webView?.let { applyBigFontMode(it, tab.bigFontModeEnabled, tab.bigFontTextZoom) }
+                            tab.webView?.let { webView ->
+                                if (tab.tiebaModeActive) {
+                                    // 贴吧页的字号由贴吧模式统一管理，保持超大字体
+                                    applyTiebaPageMode(webView)
+                                } else {
+                                    applyBigFontMode(webView, tab.bigFontModeEnabled, tab.bigFontTextZoom)
+                                }
+                            }
                         }
                         true
                     }
@@ -2476,6 +2729,70 @@ class MainActivity : AppCompatActivity() {
         updateBigFontViewport(webView, findTabByWebView(webView)?.bigFontModeEnabled == true)
     }
 
+    // ==================== 百度贴吧模式 ====================
+
+    /** 判断 URL 是否属于百度贴吧（tieba.baidu.com 及其子域） */
+    private fun isTiebaUrl(url: String?): Boolean {
+        if (url.isNullOrEmpty()) return false
+        val host = try { Uri.parse(url).host?.lowercase() } catch (_: Exception) { null }
+        return host != null && (host == "tieba.baidu.com" || host.endsWith(".tieba.baidu.com"))
+    }
+
+    /**
+     * 根据即将加载的 URL 应用或撤销百度贴吧模式。
+     * 进入贴吧页：桌面版 UA + 桌面视口 + 超大帖子字体；
+     * 离开贴吧页：恢复全局桌面模式和该标签自己的放大字体设置。
+     * 必须在 loadUrl / 链接请求发出前调用，桌面 UA 才会对本次加载生效。
+     */
+    private fun applyTiebaModeForUrl(webView: WebView, url: String?) {
+        val tab = findTabByWebView(webView) ?: return
+        val wanted = tiebaModeEnabled && isTiebaUrl(url)
+        if (wanted == tab.tiebaModeActive) return
+        tab.tiebaModeActive = wanted
+        if (wanted) {
+            applyTiebaPageMode(webView)
+        } else {
+            unregisterTiebaContentFont(webView)
+            applyDesktopMode(webView, desktopModeEnabled)
+            applyBigFontMode(webView, tab.bigFontModeEnabled, tab.bigFontTextZoom)
+        }
+    }
+
+    /**
+     * 贴吧页固定使用桌面布局，并只放大帖子正文文字。
+     * 明确关闭系统 textZoom（它会把作者/按钮/侧栏一起放大），改由注入脚本按比例放大正文。
+     */
+    private fun applyTiebaPageMode(webView: WebView) {
+        findTabByWebView(webView)?.tiebaModeActive = true
+        // 先切桌面 UA/视口；保持 1024px 桌面视口（不会被压成设备宽度）
+        applyDesktopMode(webView, true)
+        // 恢复全局字号缩放，避免作者、吧名、按钮也跟着变大
+        applyBigFontMode(webView, false)
+        registerTiebaContentFont(webView)
+    }
+
+    /** 屏幕上方 +/− 字体调整条：绑定按钮并显示当前字号 */
+    private fun setupTiebaFontBar() {
+        binding.tiebaFontMinus.setOnClickListener { adjustTiebaFontZoom(-TIEBA_FONT_ZOOM_STEP) }
+        binding.tiebaFontPlus.setOnClickListener { adjustTiebaFontZoom(TIEBA_FONT_ZOOM_STEP) }
+        binding.tiebaFontClose.setOnClickListener { binding.tiebaFontBar.visibility = View.GONE }
+        updateTiebaFontBarLabel()
+    }
+
+    private fun updateTiebaFontBarLabel() {
+        binding.tiebaFontValue.text = "${tiebaFontZoom}%"
+    }
+
+    private fun adjustTiebaFontZoom(delta: Int) {
+        tiebaFontZoom = tiebaFontZoom + delta
+        updateTiebaFontBarLabel()
+        // 只调整帖子正文的字号：对所有正在贴吧模式的标签重新注册脚本（带上新比例）并立即应用
+        for (tab in tabs) {
+            if (!tab.tiebaModeActive) continue
+            tab.webView?.let { webView -> registerTiebaContentFont(webView) }
+        }
+    }
+
     /**
      * 放大字体模式：关闭系统原生的画面级双指缩放（会导致横向溢出、需要左右滑动），
      * 改由 SelectionWebView 自己接管双指手势，只调节 textZoom（字号）；
@@ -2516,7 +2833,7 @@ class MainActivity : AppCompatActivity() {
      * 避免把桌面布局强行压成手机单栏。
      */
     private fun updateBigFontViewport(webView: WebView, bigFontEnabled: Boolean) {
-        val shouldForce = bigFontEnabled && !desktopModeEnabled
+        val shouldForce = bigFontEnabled && !isDesktopRenderingActive(webView)
         if (shouldForce) {
             if (!bigFontViewportScripts.containsKey(webView) &&
                 WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -2528,11 +2845,18 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             bigFontViewportScripts.remove(webView)?.remove()
-            if (!bigFontEnabled && !desktopModeEnabled && !webView.url.isNullOrEmpty()) {
+            if (!bigFontEnabled && !isDesktopRenderingActive(webView) && !webView.url.isNullOrEmpty()) {
                 webView.evaluateJavascript(bigFontViewportRestoreScript, null)
             }
         }
     }
+
+    /**
+     * 当前 WebView 是否正以「桌面版布局」渲染：全局桌面模式，或该页面命中了百度贴吧模式。
+     * 桌面版布局自己用 1024px 视口 + 整体缩放适配屏幕，不能再被放大字体模式强行压成设备宽度。
+     */
+    private fun isDesktopRenderingActive(webView: WebView): Boolean =
+        desktopModeEnabled || findTabByWebView(webView)?.tiebaModeActive == true
 
     /**
      * 放大字体模式重排脚本：优先用 document-start 注入（渲染前生效、无闪烁）；
@@ -2547,6 +2871,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun unregisterBigFontReflow(webView: WebView) {
         bigFontScripts.remove(webView)?.remove()
+    }
+
+    /**
+     * 贴吧模式「只放大正文」脚本：优先 document-start 注入（此后每次导航都自动生效），
+     * 并对当前已加载的页面立即执行一次。
+     * 字号会随 +/− 变化，所以每次都重新注册，保证脚本里嵌入的是最新比例。
+     */
+    private fun registerTiebaContentFont(webView: WebView) {
+        val script = tiebaContentFontScript(tiebaFontZoom / 100.0)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            tiebaFontScripts.remove(webView)?.remove()
+            tiebaFontScripts[webView] =
+                WebViewCompat.addDocumentStartJavaScript(webView, script, setOf("*"))
+        }
+        // 只在当前确实停在贴吧页时立即注入；即将导航到贴吧时由 document-start 脚本在新页面生效，
+        // 避免把放大样式短暂作用到正在离开的非贴吧页面。
+        if (isTiebaUrl(webView.url)) {
+            webView.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun unregisterTiebaContentFont(webView: WebView) {
+        tiebaFontScripts.remove(webView)?.remove()
     }
 
     /**
@@ -2991,7 +3338,11 @@ class MainActivity : AppCompatActivity() {
             it.displayUrl = null
         }
         showWebView()
-        activeTab?.webView?.loadUrl(url)
+        activeTab?.webView?.let { webView ->
+            // 必须在 loadUrl 之前应用：桌面 UA 只有赶在请求发出前设置，贴吧才会返回桌面版
+            applyTiebaModeForUrl(webView, url)
+            webView.loadUrl(url)
+        }
     }
 
     // ==================== MHTML 保存 / 打开 ====================

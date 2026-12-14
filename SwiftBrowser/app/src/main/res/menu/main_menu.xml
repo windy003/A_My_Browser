@@ -61,6 +61,14 @@
         android:icon="@drawable/ic_edit"
         android:title="放大字体模式:关" />
     <item
+        android:id="@+id/action_tieba_mode_toggle"
+        android:icon="@drawable/ic_public"
+        android:title="百度贴吧模式:关" />
+    <item
+        android:id="@+id/action_tieba_font_adjust"
+        android:icon="@drawable/ic_edit"
+        android:title="百度帖子字体调整" />
+    <item
         android:id="@+id/action_login"
         android:icon="@drawable/ic_person"
         android:title="@string/sign_in" />

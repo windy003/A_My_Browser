@@ -20,6 +20,9 @@ data class Tab(
     var bigFontModeEnabled: Boolean = false,
     // 放大字体模式上次使用的字号百分比（50–300），关闭再开启、重启 App 后都能恢复
     var bigFontTextZoom: Int = 150,
+    // 当前页面是否正以「百度贴吧模式」渲染（桌面版 UA + 桌面视口 + 超大帖子字体）。
+    // 只在打开贴吧页面时生效，离开贴吧或关闭贴吧模式后恢复原设置。
+    var tiebaModeActive: Boolean = false,
     // 从上次退出前恢复的阅读进度（纵向滚动像素）；页面加载完成后消费一次即清空
     var pendingScrollRestore: Int? = null,
     // 首页被当成一条正常历史记录叠在当前网页之上（在网页中按了首页键）：
