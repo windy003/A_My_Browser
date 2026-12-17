@@ -1,18 +1,23 @@
 package com.swiftbrowser.ui.bookmark
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
-import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -944,6 +949,75 @@ class BookmarkActivity : AppCompatActivity() {
         val compareItem: CompareItem? = null // 非标题行才有
     )
 
+    /** 比较面板列表适配器：文件夹可折叠，书签可展开/折叠其 URL */
+    private class CompareRowAdapter(private val ctx: Context) : BaseAdapter() {
+        var items: List<CompareDisplayItem> = emptyList()
+        var folderCounts: Map<String, Int> = emptyMap()
+        val collapsedFolders = mutableSetOf<String>()
+        val expandedBookmarks = mutableSetOf<CompareItem>()
+        var onFolderClick: (CompareDisplayItem) -> Unit = {}
+        var onBookmarkClick: (CompareDisplayItem) -> Unit = {}
+
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): Any = items[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val item = items[position]
+            val density = ctx.resources.displayMetrics.density
+            fun dp(v: Int) = (v * density).toInt()
+
+            val root = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+            if (item.isHeader) {
+                val count = folderCounts[item.folderName] ?: 0
+                val arrow = if (item.folderName in collapsedFolders) "▶" else "▼"
+                root.setPadding(dp(16), dp(10), dp(16), dp(10))
+                root.addView(TextView(ctx).apply {
+                    text = "📁 $arrow ${item.folderName} ($count)"
+                    textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                })
+                return root
+            }
+
+            root.setPadding(dp(36), dp(8), dp(16), dp(8))
+
+            val expanded = item.compareItem?.let { it in expandedBookmarks } == true
+
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            val titleView = TextView(ctx).apply {
+                text = item.text
+                textSize = 15f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val toggleView = TextView(ctx).apply {
+                text = if (expanded) "▼" else "▶"
+                textSize = 14f
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+            }
+            row.addView(titleView)
+            row.addView(toggleView)
+            root.addView(row)
+
+            if (expanded) {
+                val url = item.compareItem?.url.orEmpty()
+                root.addView(TextView(ctx).apply {
+                    text = url
+                    textSize = 12f
+                    setTextColor(0xFF888888.toInt())
+                    setPadding(0, dp(2), dp(28), 0)
+                })
+            }
+            return root
+        }
+    }
+
     private fun showCompareResultDialog(
         onlyLocal: List<Bookmark>,
         onlyCloud: List<CloudSyncManager.CloudBookmark>,
@@ -997,7 +1071,7 @@ class BookmarkActivity : AppCompatActivity() {
                         lastFolder = folder
                     }
                     result.add(CompareDisplayItem(
-                        text = "    ${item.title}",
+                        text = item.title,
                         isHeader = false,
                         folderName = folder,
                         compareItem = item
@@ -1013,29 +1087,20 @@ class BookmarkActivity : AppCompatActivity() {
             val removedLocalBookmarks = mutableSetOf<Long>() // 本地书签id
             val removedCloudBookmarkIds = mutableSetOf<Int>() // 云端书签id
 
-            // 文件夹折叠状态（存储已折叠的文件夹名）
-            val collapsedLocalFolders = mutableSetOf<String>()
-            val collapsedCloudFolders = mutableSetOf<String>()
-
-            // 从完整列表 + 折叠状态构建可见项和显示文本
+            // 从完整列表 + 折叠状态构建可见项
             fun buildVisibleList(
                 allItems: List<CompareDisplayItem>,
                 collapsed: Set<String>
-            ): Pair<List<CompareDisplayItem>, List<String>> {
+            ): List<CompareDisplayItem> {
                 val visible = mutableListOf<CompareDisplayItem>()
-                val texts = mutableListOf<String>()
                 for (item in allItems) {
                     if (item.isHeader) {
-                        val count = allItems.count { !it.isHeader && it.folderName == item.folderName }
-                        val arrow = if (item.folderName in collapsed) "▶" else "▼"
                         visible.add(item)
-                        texts.add("📁 $arrow ${item.folderName} ($count)")
                     } else if (item.folderName !in collapsed) {
                         visible.add(item)
-                        texts.add(item.text)
                     }
                 }
-                return visible to texts
+                return visible
             }
 
             runOnUiThread {
@@ -1072,32 +1137,53 @@ class BookmarkActivity : AppCompatActivity() {
                     setTypeface(null, android.graphics.Typeface.BOLD)
                     textSize = 15f
                 }
-                var (localVisibleItems, localTexts) = buildVisibleList(localDisplayItems, collapsedLocalFolders)
-                val localAdapter = ArrayAdapter(ctx, android.R.layout.simple_list_item_1, localTexts.toMutableList())
+                val localAdapter = CompareRowAdapter(ctx)
+                var localVisibleItems = buildVisibleList(localDisplayItems, localAdapter.collapsedFolders)
+                localAdapter.items = localVisibleItems
+                localAdapter.folderCounts = localDisplayItems
+                    .filter { !it.isHeader }
+                    .groupingBy { it.folderName }
+                    .eachCount()
                 val localListView = ListView(ctx).apply {
                     adapter = localAdapter
                 }
 
                 fun refreshLocalList() {
-                    val (visible, texts) = buildVisibleList(localDisplayItems, collapsedLocalFolders)
+                    val visible = buildVisibleList(localDisplayItems, localAdapter.collapsedFolders)
                     localVisibleItems = visible
-                    localAdapter.clear()
-                    localAdapter.addAll(texts)
+                    localAdapter.items = visible
+                    localAdapter.folderCounts = localDisplayItems
+                        .filter { !it.isHeader }
+                        .groupingBy { it.folderName }
+                        .eachCount()
                     localAdapter.notifyDataSetChanged()
                     localListView.post { expandListView(localListView) }
                     localLabel.text = "本地独有（${localDisplayItems.count { !it.isHeader }} 项）"
                 }
 
-                // 点击文件夹标题：折叠/展开
+                localAdapter.onFolderClick = { displayItem ->
+                    if (!localAdapter.collapsedFolders.add(displayItem.folderName)) {
+                        localAdapter.collapsedFolders.remove(displayItem.folderName)
+                    }
+                    refreshLocalList()
+                }
+                localAdapter.onBookmarkClick = { displayItem ->
+                    val ci = displayItem.compareItem
+                    if (ci != null) {
+                        if (!localAdapter.expandedBookmarks.add(ci)) {
+                            localAdapter.expandedBookmarks.remove(ci)
+                        }
+                        refreshLocalList()
+                    }
+                }
+
+                // 点击文件夹标题折叠/展开；点击书签展开/折叠 URL
                 localListView.setOnItemClickListener { _, _, position, _ ->
                     val displayItem = localVisibleItems.getOrNull(position) ?: return@setOnItemClickListener
                     if (displayItem.isHeader) {
-                        if (displayItem.folderName in collapsedLocalFolders) {
-                            collapsedLocalFolders.remove(displayItem.folderName)
-                        } else {
-                            collapsedLocalFolders.add(displayItem.folderName)
-                        }
-                        refreshLocalList()
+                        localAdapter.onFolderClick(displayItem)
+                    } else {
+                        localAdapter.onBookmarkClick(displayItem)
                     }
                 }
 
@@ -1121,8 +1207,11 @@ class BookmarkActivity : AppCompatActivity() {
                                             removedLocalBookmarks.add(bm.id)
                                         }
                                     }
+                                    localAdapter.expandedBookmarks.removeAll { ci ->
+                                        ci.localBookmark?.id?.let { it in removedLocalBookmarks } == true
+                                    }
                                     localDisplayItems.removeAll { it.folderName == folderName }
-                                    collapsedLocalFolders.remove(folderName)
+                                    localAdapter.collapsedFolders.remove(folderName)
                                     refreshLocalList()
                                     Toast.makeText(ctx, "已删除 $count 条本地书签", Toast.LENGTH_SHORT).show()
                                 }
@@ -1140,11 +1229,12 @@ class BookmarkActivity : AppCompatActivity() {
                                         bookmarkDao.deleteById(bm.id)
                                         removedLocalBookmarks.add(bm.id)
                                     }
+                                    displayItem.compareItem?.let { localAdapter.expandedBookmarks.remove(it) }
                                     localDisplayItems.remove(displayItem)
                                     val folder = displayItem.folderName
                                     if (localDisplayItems.none { !it.isHeader && it.folderName == folder }) {
                                         localDisplayItems.removeAll { it.isHeader && it.folderName == folder }
-                                        collapsedLocalFolders.remove(folder)
+                                        localAdapter.collapsedFolders.remove(folder)
                                     }
                                     refreshLocalList()
                                     Toast.makeText(ctx, "已删除", Toast.LENGTH_SHORT).show()
@@ -1163,32 +1253,53 @@ class BookmarkActivity : AppCompatActivity() {
                     setTypeface(null, android.graphics.Typeface.BOLD)
                     textSize = 15f
                 }
-                var (cloudVisibleItems, cloudTexts) = buildVisibleList(cloudDisplayItems, collapsedCloudFolders)
-                val cloudAdapter = ArrayAdapter(ctx, android.R.layout.simple_list_item_1, cloudTexts.toMutableList())
+                val cloudAdapter = CompareRowAdapter(ctx)
+                var cloudVisibleItems = buildVisibleList(cloudDisplayItems, cloudAdapter.collapsedFolders)
+                cloudAdapter.items = cloudVisibleItems
+                cloudAdapter.folderCounts = cloudDisplayItems
+                    .filter { !it.isHeader }
+                    .groupingBy { it.folderName }
+                    .eachCount()
                 val cloudListView = ListView(ctx).apply {
                     adapter = cloudAdapter
                 }
 
                 fun refreshCloudList() {
-                    val (visible, texts) = buildVisibleList(cloudDisplayItems, collapsedCloudFolders)
+                    val visible = buildVisibleList(cloudDisplayItems, cloudAdapter.collapsedFolders)
                     cloudVisibleItems = visible
-                    cloudAdapter.clear()
-                    cloudAdapter.addAll(texts)
+                    cloudAdapter.items = visible
+                    cloudAdapter.folderCounts = cloudDisplayItems
+                        .filter { !it.isHeader }
+                        .groupingBy { it.folderName }
+                        .eachCount()
                     cloudAdapter.notifyDataSetChanged()
                     cloudListView.post { expandListView(cloudListView) }
                     cloudLabel.text = "云端独有（${cloudDisplayItems.count { !it.isHeader }} 项）"
                 }
 
-                // 点击文件夹标题：折叠/展开
+                cloudAdapter.onFolderClick = { displayItem ->
+                    if (!cloudAdapter.collapsedFolders.add(displayItem.folderName)) {
+                        cloudAdapter.collapsedFolders.remove(displayItem.folderName)
+                    }
+                    refreshCloudList()
+                }
+                cloudAdapter.onBookmarkClick = { displayItem ->
+                    val ci = displayItem.compareItem
+                    if (ci != null) {
+                        if (!cloudAdapter.expandedBookmarks.add(ci)) {
+                            cloudAdapter.expandedBookmarks.remove(ci)
+                        }
+                        refreshCloudList()
+                    }
+                }
+
+                // 点击文件夹标题折叠/展开；点击书签展开/折叠 URL
                 cloudListView.setOnItemClickListener { _, _, position, _ ->
                     val displayItem = cloudVisibleItems.getOrNull(position) ?: return@setOnItemClickListener
                     if (displayItem.isHeader) {
-                        if (displayItem.folderName in collapsedCloudFolders) {
-                            collapsedCloudFolders.remove(displayItem.folderName)
-                        } else {
-                            collapsedCloudFolders.add(displayItem.folderName)
-                        }
-                        refreshCloudList()
+                        cloudAdapter.onFolderClick(displayItem)
+                    } else {
+                        cloudAdapter.onBookmarkClick(displayItem)
                     }
                 }
 
@@ -1215,8 +1326,11 @@ class BookmarkActivity : AppCompatActivity() {
                                                 }
                                             }
                                         }
+                                        cloudAdapter.expandedBookmarks.removeAll { ci ->
+                                            ci.cloudBookmark?.id?.let { it in removedCloudBookmarkIds } == true
+                                        }
                                         cloudDisplayItems.removeAll { it.folderName == folderName }
-                                        collapsedCloudFolders.remove(folderName)
+                                        cloudAdapter.collapsedFolders.remove(folderName)
                                         refreshCloudList()
                                         Toast.makeText(ctx, "已删除 $count 条云端书签", Toast.LENGTH_SHORT).show()
                                     } catch (e: Exception) {
@@ -1240,11 +1354,12 @@ class BookmarkActivity : AppCompatActivity() {
                                                 removedCloudBookmarkIds.add(cb.id)
                                             }
                                         }
+                                        displayItem.compareItem?.let { cloudAdapter.expandedBookmarks.remove(it) }
                                         cloudDisplayItems.remove(displayItem)
                                         val folder = displayItem.folderName
                                         if (cloudDisplayItems.none { !it.isHeader && it.folderName == folder }) {
                                             cloudDisplayItems.removeAll { it.isHeader && it.folderName == folder }
-                                            collapsedCloudFolders.remove(folder)
+                                            cloudAdapter.collapsedFolders.remove(folder)
                                         }
                                         refreshCloudList()
                                         Toast.makeText(ctx, "已删除", Toast.LENGTH_SHORT).show()
@@ -1285,7 +1400,7 @@ class BookmarkActivity : AppCompatActivity() {
                 }
 
                 val hint = android.widget.TextView(ctx).apply {
-                    text = "长按书签或文件夹可删除，确认无误后点击同步"
+                    text = "点击书签或 ▶ 可展开/折叠 URL，长按书签或文件夹可删除，确认无误后点击同步"
                     setPadding(24, 8, 24, 4)
                     textSize = 12f
                     setTextColor(0xFF888888.toInt())
