@@ -941,6 +941,7 @@ class MainActivity : AppCompatActivity() {
                 obj.put("title", tab.title ?: org.json.JSONObject.NULL)
                 obj.put("scrollY", tab.webView?.scrollY ?: 0)
                 obj.put("bigFontMode", tab.bigFontModeEnabled)
+                if (tab.bigFontPageUrl != null) obj.put("bigFontPageUrl", tab.bigFontPageUrl)
                 obj.put("textZoom", tab.webView?.settings?.textZoom ?: tab.bigFontTextZoom)
                 arr.put(obj)
             }
@@ -973,6 +974,8 @@ class MainActivity : AppCompatActivity() {
                 if (scrollY > 0) tab.pendingScrollRestore = scrollY
                 // 恢复放大字体模式（必须在 loadUrl 之前应用，document-start 脚本才能命中首次加载）
                 tab.bigFontModeEnabled = obj.optBoolean("bigFontMode", false)
+                tab.bigFontPageUrl = if (obj.isNull("bigFontPageUrl")) url
+                    else obj.optString("bigFontPageUrl").takeIf { it.isNotEmpty() }
                 tab.bigFontTextZoom = obj.optInt("textZoom", BIG_FONT_TEXT_ZOOM)
                     .coerceIn(MIN_TEXT_ZOOM, MAX_TEXT_ZOOM)
                 if (tab.bigFontModeEnabled) {
@@ -1121,6 +1124,8 @@ class MainActivity : AppCompatActivity() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     Log.d("OAuthDebug", "onPageStarted url=$url view=${view?.hashCode()}")
+                    // 放大字体模式只针对当前页面：发生整页导航到其它 URL 时自动关闭
+                    if (view != null) clearBigFontModeIfLeavingPage(view, url)
                     // 百度贴吧模式：在页面开始加载时根据目标 URL 切换桌面/普通渲染。
                     // 导航前的 loadUrl / shouldOverrideUrlLoading 已经预先切换过 UA；
                     // 这里再兜底一次（服务器重定向等场景），保证贴吧页一定走桌面配置。
@@ -1294,6 +1299,11 @@ class MainActivity : AppCompatActivity() {
                     val host = request.url?.host?.lowercase() ?: return false
                     if (isAdHost(host)) {
                         return true // 阻止跳转到广告页面
+                    }
+                    // 点击链接跳到其它页面时，先关闭当前页面的放大字体模式，
+                    // 避免新页面在请求/渲染阶段沿用放大的字号
+                    if (view != null && request?.isForMainFrame == true) {
+                        clearBigFontModeIfLeavingPage(view, url)
                     }
                     // 点击链接跳转到贴吧（或其他站点）时，在请求真正发出前切换好
                     // 贴吧模式的桌面 UA / 视口，否则这次加载会先拿到手机版页面。
@@ -1564,6 +1574,7 @@ class MainActivity : AppCompatActivity() {
                 // 在当前标签打开；发起页不是激活标签时先切回去
                 if (activeTab != targetTab) switchToTab(targetTab) else showWebView()
                 targetTab.webView?.let { webView ->
+                    clearBigFontModeIfLeavingPage(webView, url)
                     applyTiebaModeForUrl(webView, url)
                     webView.loadUrl(url)
                 }
@@ -2495,7 +2506,7 @@ class MainActivity : AppCompatActivity() {
             desktopModeItem.title = "桌面模式:" + if (desktopModeEnabled) "开" else "关"
 
             val bigFontModeItem = popup.menu.findItem(R.id.action_big_font_mode_toggle)
-            bigFontModeItem.title = "放大字体模式(当前标签):" + if (activeTab?.bigFontModeEnabled == true) "开" else "关"
+            bigFontModeItem.title = "放大字体模式(当前页面):" + if (activeTab?.bigFontModeEnabled == true) "开" else "关"
 
             val tiebaModeItem = popup.menu.findItem(R.id.action_tieba_mode_toggle)
             tiebaModeItem.title = "百度贴吧模式:" + if (tiebaModeEnabled) "开" else "关"
@@ -2658,12 +2669,17 @@ class MainActivity : AppCompatActivity() {
                             Toast.makeText(this, "请先浏览一个网页", Toast.LENGTH_SHORT).show()
                         } else {
                             tab.bigFontModeEnabled = !tab.bigFontModeEnabled
+                            tab.bigFontPageUrl = if (tab.bigFontModeEnabled) {
+                                tab.url ?: tab.webView?.url
+                            } else {
+                                null
+                            }
                             Toast.makeText(
                                 this,
-                                "放大字体模式已" + if (tab.bigFontModeEnabled) "开启（双指捏合调字号，文字自动换行，仅当前标签页）" else "关闭",
+                                "放大字体模式已" + if (tab.bigFontModeEnabled) "开启（双指捏合调字号，文字自动换行，仅当前页面有效，跳转其它页面自动关闭）" else "关闭",
                                 Toast.LENGTH_SHORT
                             ).show()
-                            // 只对当前标签页实时生效，其他标签页不受影响，无需重新加载
+                            // 只对当前页面实时生效，其他页面不受影响，无需重新加载
                             tab.webView?.let { webView ->
                                 if (tab.tiebaModeActive) {
                                     // 贴吧页的字号由贴吧模式统一管理，保持超大字体
@@ -2899,6 +2915,34 @@ class MainActivity : AppCompatActivity() {
             if (!tab.tiebaModeActive) continue
             tab.webView?.let { webView -> registerTiebaContentFont(webView) }
         }
+    }
+
+    /**
+     * 放大字体模式只针对开启时的当前页面有效：导航到其它 URL 时自动关闭该标签的模式，
+     * 新页面恢复普通字号。同一页面刷新或仅 #hash 变化（页内锚点）不受影响。
+     */
+    private fun clearBigFontModeIfLeavingPage(webView: WebView, targetUrl: String?) {
+        val tab = findTabByWebView(webView) ?: return
+        if (!tab.bigFontModeEnabled) return
+        val currentUrl = tab.bigFontPageUrl ?: tab.url
+        if (currentUrl != null && targetUrl != null && isSamePageUrl(currentUrl, targetUrl)) return
+        tab.bigFontModeEnabled = false
+        tab.bigFontPageUrl = null
+        if (tab.tiebaModeActive) {
+            // 贴吧页的字号由贴吧模式统一管理
+            applyTiebaPageMode(webView)
+        } else {
+            applyBigFontMode(webView, false)
+        }
+    }
+
+    /** 比较两个 URL 是否指向同一页面（忽略 #hash 片段） */
+    private fun isSamePageUrl(a: String, b: String): Boolean {
+        fun stripFragment(url: String): String {
+            val idx = url.indexOf('#')
+            return if (idx >= 0) url.substring(0, idx) else url
+        }
+        return stripFragment(a) == stripFragment(b)
     }
 
     /**
@@ -3447,6 +3491,8 @@ class MainActivity : AppCompatActivity() {
         }
         showWebView()
         activeTab?.webView?.let { webView ->
+            // 放大字体模式只针对当前页面：打开其它地址时先关闭，新页面用普通字号
+            clearBigFontModeIfLeavingPage(webView, url)
             // 必须在 loadUrl 之前应用：桌面 UA 只有赶在请求发出前设置，贴吧才会返回桌面版
             applyTiebaModeForUrl(webView, url)
             webView.loadUrl(url)

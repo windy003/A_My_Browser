@@ -16,8 +16,10 @@ data class Tab(
     // window.open() 弹窗标签页对应的发起标签页 id：弹窗执行 window.close()
     // （如 OAuth 登录流程结束时）应切回这个标签页，而不是留在已经没用的空白弹窗上
     var openerTabId: Long? = null,
-    // 放大字体模式：每个标签页独立开关，互不影响
+    // 放大字体模式：只针对开启时的当前页面有效，跳转到其它页面自动关闭
     var bigFontModeEnabled: Boolean = false,
+    // 开启放大字体模式时所在页面的 URL；导航到其它 URL 时据此关闭模式
+    var bigFontPageUrl: String? = null,
     // 放大字体模式上次使用的字号百分比（50–300），关闭再开启、重启 App 后都能恢复
     var bigFontTextZoom: Int = 150,
     // 当前页面是否正以「百度贴吧模式」渲染（桌面版 UA + 桌面视口 + 超大帖子字体）。
