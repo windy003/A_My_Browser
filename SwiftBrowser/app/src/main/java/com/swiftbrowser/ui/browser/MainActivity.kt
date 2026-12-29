@@ -131,6 +131,15 @@ class MainActivity : AppCompatActivity() {
 
     // 放大字体模式：只放大字号（不整体缩放画面），依赖网页自适应宽度自动屏内换行，避免横向溢出。
     // 每个标签页独立开关（存于 Tab.bigFontModeEnabled），不做全局统一配置。
+    // 上次使用的字号百分比：打开本地文件（file://）默认进入放大字体模式时沿用该比例。
+    private var lastBigFontTextZoom: Int
+        get() = prefs.getInt("big_font_text_zoom", BIG_FONT_TEXT_ZOOM)
+            .coerceIn(MIN_TEXT_ZOOM, MAX_TEXT_ZOOM)
+        set(value) {
+            prefs.edit()
+                .putInt("big_font_text_zoom", value.coerceIn(MIN_TEXT_ZOOM, MAX_TEXT_ZOOM))
+                .apply()
+        }
     // 系统 WebView 内核的 Chrome 主版本号，用于拼出与真实 Chrome 一致的 User-Agent
     private val chromeMajorVersion: String by lazy {
         Regex("Chrome/(\\d+)")
@@ -978,6 +987,14 @@ class MainActivity : AppCompatActivity() {
                     else obj.optString("bigFontPageUrl").takeIf { it.isNotEmpty() }
                 tab.bigFontTextZoom = obj.optInt("textZoom", BIG_FONT_TEXT_ZOOM)
                     .coerceIn(MIN_TEXT_ZOOM, MAX_TEXT_ZOOM)
+                // 本地文件（file://）默认使用放大字体模式，并沿用上次的字号比例
+                if (url != null && url.startsWith("file:") && !tab.bigFontModeEnabled) {
+                    tab.bigFontModeEnabled = true
+                    tab.bigFontPageUrl = url
+                    tab.bigFontTextZoom = lastBigFontTextZoom
+                } else if (tab.bigFontModeEnabled) {
+                    lastBigFontTextZoom = tab.bigFontTextZoom
+                }
                 if (tab.bigFontModeEnabled) {
                     tab.webView?.let { applyBigFontMode(it, true, tab.bigFontTextZoom) }
                 }
@@ -1717,7 +1734,7 @@ class MainActivity : AppCompatActivity() {
                     if (abs(target - lastAppliedTextZoom) >= 2) {
                         lastAppliedTextZoom = target
                         settings.textZoom = target
-                        findTabByWebView(this@SelectionWebView)?.bigFontTextZoom = target
+                        updateBigFontTextZoom(this@SelectionWebView, target)
                     }
                     return true
                 }
@@ -1730,7 +1747,7 @@ class MainActivity : AppCompatActivity() {
                         settings.textZoom = target
                     }
                     lastAppliedTextZoom = target
-                    findTabByWebView(this@SelectionWebView)?.bigFontTextZoom = target
+                    updateBigFontTextZoom(this@SelectionWebView, target)
                 }
             }
         )
@@ -2921,6 +2938,21 @@ class MainActivity : AppCompatActivity() {
      * 放大字体模式只针对开启时的当前页面有效：导航到其它 URL 时自动关闭该标签的模式，
      * 新页面恢复普通字号。同一页面刷新或仅 #hash 变化（页内锚点）不受影响。
      */
+    /** 记录放大字体模式的字号，并记住为以后打开本地文件时的默认比例 */
+    private fun updateBigFontTextZoom(webView: WebView, zoom: Int) {
+        findTabByWebView(webView)?.bigFontTextZoom = zoom
+        lastBigFontTextZoom = zoom
+    }
+
+    /** 打开本地文件（file://）时默认进入放大字体模式，并应用上次调节的字号比例 */
+    private fun enableBigFontForLocalFile(tab: Tab, pageUrl: String) {
+        val zoom = lastBigFontTextZoom
+        tab.bigFontTextZoom = zoom
+        tab.bigFontModeEnabled = true
+        tab.bigFontPageUrl = pageUrl
+        tab.webView?.let { applyBigFontMode(it, true, zoom) }
+    }
+
     private fun clearBigFontModeIfLeavingPage(webView: WebView, targetUrl: String?) {
         val tab = findTabByWebView(webView) ?: return
         if (!tab.bigFontModeEnabled) return
@@ -3344,14 +3376,14 @@ class MainActivity : AppCompatActivity() {
     private fun reloadMhtmlForT2S(webView: WebView?, enable: Boolean): Boolean {
         val url = webView?.url ?: return false
         if (!url.startsWith("file://")) return false
-        val path = url.removePrefix("file://")
+        val path = Uri.parse(url).path ?: return false
         if (!isMhtmlPath(path)) return false
         val current = File(path)
         return if (enable) {
             if (current.name.contains("_t2s.")) return true
             val dst = convertedFileFor(current)
             if (current.exists() && convertMhtmlFile(current, dst)) {
-                webView.loadUrl("file://${dst.absolutePath}")
+                webView.loadUrl(Uri.fromFile(dst).toString())
             }
             true
         } else {
@@ -3363,7 +3395,7 @@ class MainActivity : AppCompatActivity() {
                     current.name.substring(0, idx) + "." +
                         current.name.substring(idx + marker.length)
                 )
-                if (original.exists()) webView.loadUrl("file://${original.absolutePath}")
+                if (original.exists()) webView.loadUrl(Uri.fromFile(original).toString())
             }
             true
         }
@@ -3493,6 +3525,8 @@ class MainActivity : AppCompatActivity() {
         activeTab?.webView?.let { webView ->
             // 放大字体模式只针对当前页面：打开其它地址时先关闭，新页面用普通字号
             clearBigFontModeIfLeavingPage(webView, url)
+            // 本地文件（file://）默认使用放大字体模式，并沿用上次的字号比例
+            if (url.startsWith("file:")) activeTab?.let { enableBigFontForLocalFile(it, url) }
             // 必须在 loadUrl 之前应用：桌面 UA 只有赶在请求发出前设置，贴吧才会返回桌面版
             applyTiebaModeForUrl(webView, url)
             webView.loadUrl(url)
@@ -3581,10 +3615,12 @@ class MainActivity : AppCompatActivity() {
             }
             showWebView()
             Log.d("T2S", "openLocalUri load=${loadFile.name} display=$uri")
-            val loadedUrl = "file://${loadFile.absolutePath}"
+            val loadedUrl = Uri.fromFile(loadFile).toString()
             activeTab?.let { tab ->
                 tab.loadedLocalUrl = loadedUrl
                 tab.displayUrl = uri.toString()
+                // 本地文件默认使用放大字体模式，并沿用上次的字号比例
+                enableBigFontForLocalFile(tab, loadedUrl)
             }
             activeTab?.webView?.loadUrl(loadedUrl)
         } catch (e: Exception) {
@@ -3644,8 +3680,9 @@ class MainActivity : AppCompatActivity() {
     private fun buildCacheFileName(
         stamp: Long, displayName: String, mime: String?, isMhtml: Boolean
     ): String {
+        // '#'、'%' 等字符在 file:// URL 中会被当作片段分隔符/转义符，导致 ERR_FILE_NOT_FOUND
         val safeName = displayName
-            .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]"), "_")
+            .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t#%]"), "_")
             .trim()
             .take(80)
             .ifBlank { "file" }
