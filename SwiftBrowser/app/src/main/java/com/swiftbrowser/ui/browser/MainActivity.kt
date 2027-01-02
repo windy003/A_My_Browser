@@ -64,6 +64,7 @@ import kotlin.math.roundToInt
 import com.swiftbrowser.R
 import com.swiftbrowser.SwiftBrowserApp
 import com.swiftbrowser.data.entity.Bookmark
+import com.swiftbrowser.data.entity.DownloadRecord
 import com.swiftbrowser.download.DownloadService
 import com.swiftbrowser.databinding.ActivityMainBinding
 import com.swiftbrowser.ui.auth.LoginActivity
@@ -74,7 +75,9 @@ import com.swiftbrowser.ui.speeddial.SpeedDialAdapter
 import com.swiftbrowser.ui.speeddial.SpeedDialDragHelper
 import com.swiftbrowser.ui.speeddial.SpeedDialItem
 import com.swiftbrowser.util.FaviconProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -167,6 +170,8 @@ class MainActivity : AppCompatActivity() {
     private val bigFontViewportScripts = HashMap<WebView, ScriptHandler>()
     // 百度贴吧模式下为各 WebView 注册的「只放大正文」脚本句柄
     private val tiebaFontScripts = HashMap<WebView, ScriptHandler>()
+    // 记录 blob 下载文件名的 document-start 脚本句柄
+    private val blobDownloadScripts = HashMap<WebView, ScriptHandler>()
     // 把网页 viewport 宽度强制为桌面宽度的脚本（渲染前注入）
     private val desktopViewportScript: String by lazy {
         """
@@ -706,15 +711,26 @@ class MainActivity : AppCompatActivity() {
     private var pendingDownload: PendingDownload? = null
     private data class PendingDownload(val url: String, val contentDisposition: String?, val mimeType: String?, val fileName: String)
 
+    // 已在内存里拿到内容（blob:/data:）的下载，等待权限确认后再写入
+    private var pendingBytesDownload: PendingBytesDownload? = null
+    private data class PendingBytesDownload(val bytes: ByteArray, val fileName: String, val mimeType: String)
+
+    // blob URL 下载：JS 页面把内容读成 base64 后经 DownloadBridge 回传，用 id 关联请求
+    private var blobRequestSeq = 0
+    private val pendingBlobDownloads = HashMap<String, PendingBlobDownload>()
+    private data class PendingBlobDownload(val fallbackName: String, val mimeType: String?)
+
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
             pendingDownload?.let { startDownload(it.url, it.contentDisposition, it.mimeType, it.fileName) }
+            pendingBytesDownload?.let { saveBytesToDownloads(it.bytes, it.fileName, it.mimeType) }
         } else {
             Toast.makeText(this, R.string.download_need_permission, Toast.LENGTH_SHORT).show()
         }
         pendingDownload = null
+        pendingBytesDownload = null
     }
 
     // WebView 文件选择（<input type="file">）
@@ -817,6 +833,7 @@ class MainActivity : AppCompatActivity() {
                 bigFontViewportScripts.remove(webView)?.remove()
                 tiebaFontScripts.remove(webView)?.remove()
                 desktopScripts.remove(webView)?.remove()
+                blobDownloadScripts.remove(webView)?.remove()
                 webView.destroy()
             }
         }
@@ -903,6 +920,7 @@ class MainActivity : AppCompatActivity() {
         tab.webView?.let { bigFontScripts.remove(it)?.remove() }
         tab.webView?.let { bigFontViewportScripts.remove(it)?.remove() }
         tab.webView?.let { tiebaFontScripts.remove(it)?.remove() }
+        tab.webView?.let { blobDownloadScripts.remove(it)?.remove() }
         tab.webView?.destroy()
 
         if (tab == activeTab) {
@@ -1136,6 +1154,9 @@ class MainActivity : AppCompatActivity() {
             // 原生剪贴板桥接：WebView 默认拒绝 navigator.clipboard.writeText（异步剪贴板 API），
             // 导致 Claude 等网站的"复制代码"按钮点击无效。通过此桥接把写剪贴板交给原生处理。
             addJavascriptInterface(ClipboardBridge(), "AndroidClipboard")
+            // blob URL 下载桥接：页面把内存里的 Blob 读成 base64 后交给原生保存
+            addJavascriptInterface(DownloadBridge(), "AndroidDownload")
+            registerBlobDownloadNameScript(this)
 
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -1152,6 +1173,11 @@ class MainActivity : AppCompatActivity() {
                     if (view != null && isDesktopRenderingActive(view) &&
                         !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                         view.evaluateJavascript(desktopViewportScript, null)
+                    }
+                    // blob 下载文件名记录脚本的回退注入
+                    if (view != null &&
+                        !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                        view.evaluateJavascript(blobDownloadNameScript, null)
                     }
                     // 放大字体模式重排样式的回退路径：设备不支持 DOCUMENT_START_SCRIPT 时，
                     // 在页面开始加载时尽早注入（脚本会在 DOMContentLoaded 前后自行重试）。
@@ -1539,8 +1565,16 @@ class MainActivity : AppCompatActivity() {
 
             // 下载监听
             setDownloadListener { url, _userAgent, contentDisposition, mimeType, _contentLength ->
-                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                showDownloadConfirmDialog(url, contentDisposition, mimeType, fileName)
+                when {
+                    // blob: 是页面内存里的数据，DownloadService 用 HTTP 请求不了，
+                    // 必须让页面 JS 把内容读成 base64 交给原生保存
+                    url.startsWith("blob:") -> startBlobDownload(this, url, contentDisposition, mimeType)
+                    url.startsWith("data:") -> startDataUriDownload(url, contentDisposition)
+                    else -> {
+                        val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                        showDownloadConfirmDialog(url, contentDisposition, mimeType, fileName)
+                    }
+                }
             }
 
             // 长按图片：弹出"下载图片"菜单
@@ -1897,6 +1931,252 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    // ==================== 内存数据下载（blob: / data:） ====================
+    // 不少网页用 Blob + URL.createObjectURL + <a download> 导出文件（如 LRC 导出）。
+    // WebView 的 DownloadListener 只会收到一个 blob: URL，DownloadService 用
+    // HttpURLConnection 请求不了这种协议，只能由页面 JS 把内容读出来交给原生保存。
+
+    /**
+     * 记录 <a download href="blob:..."> 的文件名。
+     * DownloadListener 拿不到 download 属性，所以预先在页面里把 blob URL → 文件名记下来。
+     */
+    private val blobDownloadNameScript: String
+        get() = """
+            (function() {
+                if (window.__swiftBlobDownloadNames) return;
+                window.__swiftBlobDownloadNames = {};
+                function record(a) {
+                    try {
+                        var href = a.href || '';
+                        var name = a.getAttribute('download');
+                        if (href.indexOf('blob:') === 0 && name) {
+                            window.__swiftBlobDownloadNames[href] = name;
+                        }
+                    } catch (e) {}
+                }
+                var originalClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function() {
+                    if (this.hasAttribute && this.hasAttribute('download')) record(this);
+                    return originalClick.apply(this, arguments);
+                };
+                document.addEventListener('click', function(e) {
+                    try {
+                        var a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
+                        if (a) record(a);
+                    } catch (e) {}
+                }, true);
+            })();
+        """.trimIndent()
+
+    private fun registerBlobDownloadNameScript(webView: WebView) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        if (blobDownloadScripts.containsKey(webView)) return
+        blobDownloadScripts[webView] =
+            WebViewCompat.addDocumentStartJavaScript(webView, blobDownloadNameScript, setOf("*"))
+    }
+
+    // 网页 JS 调用的原生下载桥接
+    private inner class DownloadBridge {
+        @JavascriptInterface
+        fun onBlobDownloaded(id: String, fileName: String, mimeType: String, base64: String?) {
+            runOnUiThread { handleBlobDownloaded(id, fileName, mimeType, base64) }
+        }
+    }
+
+    private fun startBlobDownload(webView: WebView, blobUrl: String, contentDisposition: String?, mimeType: String?) {
+        val fallbackName = URLUtil.guessFileName(blobUrl, contentDisposition, mimeType)
+        val id = (++blobRequestSeq).toString()
+        pendingBlobDownloads[id] = PendingBlobDownload(fallbackName, mimeType)
+        val js = """
+            (function() {
+                var id = ${org.json.JSONObject.quote(id)};
+                var url = ${org.json.JSONObject.quote(blobUrl)};
+                function fail() {
+                    try { AndroidDownload.onBlobDownloaded(id, '', '', null); } catch (e) {}
+                }
+                try {
+                    fetch(url).then(function(r) { return r.blob(); }).then(function(blob) {
+                        var reader = new FileReader();
+                        reader.onload = function() {
+                            try {
+                                var data = String(reader.result || '');
+                                var comma = data.indexOf(',');
+                                var names = window.__swiftBlobDownloadNames || {};
+                                var name = names[url] || '';
+                                AndroidDownload.onBlobDownloaded(
+                                    id, name, blob.type || '',
+                                    comma >= 0 ? data.slice(comma + 1) : ''
+                                );
+                            } catch (e) { fail(); }
+                        };
+                        reader.onerror = fail;
+                        reader.readAsDataURL(blob);
+                    }).catch(fail);
+                } catch (e) { fail(); }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun handleBlobDownloaded(id: String, jsFileName: String, jsMimeType: String, base64: String?) {
+        val pending = pendingBlobDownloads.remove(id) ?: return
+        if (base64 == null) {
+            Toast.makeText(this, getString(R.string.download_failed, "读取文件内容失败"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val bytes = try {
+            android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+        } catch (_: Exception) {
+            null
+        }
+        if (bytes == null) {
+            Toast.makeText(this, getString(R.string.download_failed, "数据解码失败"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val fileName = sanitizeDownloadFileName(jsFileName).ifBlank { pending.fallbackName }
+        val mimeType = jsMimeType.ifBlank { pending.mimeType.orEmpty() }
+            .ifBlank { MimeTypeMap.getSingleton().getMimeTypeFromExtension(fileExtension(fileName)) ?: "application/octet-stream" }
+        showInMemoryDownloadConfirmDialog(bytes, fileName, mimeType)
+    }
+
+    private fun startDataUriDownload(dataUri: String, contentDisposition: String?) {
+        val commaIndex = dataUri.indexOf(',')
+        if (commaIndex < 0) return
+        val header = dataUri.substring(5, commaIndex)
+        val mimeType = header.substringBefore(';').ifBlank { "application/octet-stream" }
+        val dataPart = dataUri.substring(commaIndex + 1)
+        val bytes = try {
+            if (header.contains("base64")) {
+                android.util.Base64.decode(dataPart, android.util.Base64.DEFAULT)
+            } else {
+                Uri.decode(dataPart).toByteArray()
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (bytes == null) {
+            Toast.makeText(this, getString(R.string.download_failed, "数据解码失败"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 不能把整个 data URI 传给 guessFileName（可能非常大），只借用它解析 contentDisposition 里的文件名
+        val fallbackName = URLUtil.guessFileName("data:", contentDisposition, mimeType)
+            .ifBlank { "download." + (MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin") }
+        val fileName = sanitizeDownloadFileName(fallbackName)
+        showInMemoryDownloadConfirmDialog(bytes, fileName, mimeType)
+    }
+
+    private fun showInMemoryDownloadConfirmDialog(bytes: ByteArray, fileName: String, mimeType: String) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.download_confirm)
+            .setMessage(getString(R.string.download_confirm_message, fileName))
+            .setPositiveButton(R.string.save) { _, _ ->
+                requestSaveBytes(bytes, fileName, mimeType)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun requestSaveBytes(bytes: ByteArray, fileName: String, mimeType: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+                pendingBytesDownload = PendingBytesDownload(bytes, fileName, mimeType)
+                storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                return
+            }
+        }
+        saveBytesToDownloads(bytes, fileName, mimeType)
+    }
+
+    private fun saveBytesToDownloads(bytes: ByteArray, rawFileName: String, mimeType: String) {
+        lifecycleScope.launch {
+            var finalName: String? = null
+            var error: String? = null
+            withContext(Dispatchers.IO) {
+                try {
+                    val name = uniqueDownloadFileName(rawFileName)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                            put(android.provider.MediaStore.Downloads.MIME_TYPE, mimeType)
+                            put(android.provider.MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val uri = contentResolver.insert(
+                            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                        ) ?: throw IllegalStateException("无法在下载目录创建文件")
+                        try {
+                            val out = contentResolver.openOutputStream(uri)
+                                ?: throw IllegalStateException("无法写入下载目录")
+                            out.use { it.write(bytes) }
+                        } catch (e: Exception) {
+                            try { contentResolver.delete(uri, null, null) } catch (_: Exception) { }
+                            throw e
+                        }
+                        contentResolver.update(uri, android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                        }, null, null)
+                    } else {
+                        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                        dir.mkdirs()
+                        File(dir, name).outputStream().use { it.write(bytes) }
+                    }
+                    finalName = name
+                } catch (e: Exception) {
+                    error = e.message ?: e.javaClass.simpleName
+                }
+            }
+            val savedName = finalName
+            if (savedName != null) {
+                try {
+                    app.database.downloadRecordDao().insert(
+                        DownloadRecord(fileName = savedName, url = "blob:", mimeType = mimeType)
+                    )
+                } catch (_: Exception) { }
+                Toast.makeText(this@MainActivity, getString(R.string.download_complete, savedName), Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this@MainActivity, getString(R.string.download_failed, error ?: "未知错误"), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun sanitizeDownloadFileName(name: String): String {
+        val cleaned = name.substringAfterLast('/').substringAfterLast('\\')
+            .filter { it >= ' ' && it != '\u007f' }
+            .trim()
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "" else cleaned
+    }
+
+    private fun fileExtension(fileName: String): String {
+        val dot = fileName.lastIndexOf('.')
+        return if (dot > 0 && dot < fileName.length - 1) fileName.substring(dot + 1).lowercase() else ""
+    }
+
+    private fun uniqueDownloadFileName(raw: String): String {
+        val fileName = sanitizeDownloadFileName(raw).ifBlank { "download" }
+        val dot = fileName.lastIndexOf('.')
+        val base = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        if (!downloadFileExists(fileName)) return fileName
+        var counter = 1
+        while (downloadFileExists("$base($counter)$ext")) counter++
+        return "$base($counter)$ext"
+    }
+
+    private fun downloadFileExists(name: String): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            contentResolver.query(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(android.provider.MediaStore.Downloads._ID),
+                "${android.provider.MediaStore.Downloads.DISPLAY_NAME}=? AND ${android.provider.MediaStore.Downloads.RELATIVE_PATH}=?",
+                arrayOf(name, Environment.DIRECTORY_DOWNLOADS + "/"),
+                null
+            )?.use { it.count > 0 } ?: false
+        } else {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name).exists()
+        }
     }
 
     private fun requestDownload(url: String, contentDisposition: String?, mimeType: String?, fileName: String) {
